@@ -8,7 +8,6 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from huggingface_hub import InferenceClient
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import A4
@@ -22,10 +21,48 @@ app = FastAPI(title="FinAI Research Lab API", version="4.0.0")
 origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
 app.add_middleware(CORSMiddleware, allow_origins=[origin, "http://localhost:5173"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
-HF_TOKEN = os.getenv("HF_TOKEN")
-print("Token acquired")
-HF_MODEL = os.getenv("HF_MODEL", "Qwen/Qwen2.5-7B-Instruct")
-HF_JUDGE_MODEL = os.getenv("HF_JUDGE_MODEL", HF_MODEL)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_BASE_URL = os.getenv(
+    "OPENROUTER_BASE_URL",
+    "https://openrouter.ai/api/v1"
+).rstrip("/")
+
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL",
+    "google/gemma-4-31b-it:free"
+)
+OPENROUTER_FALLBACK_MODELS = tuple(
+    model.strip()
+    for model in os.getenv(
+        "OPENROUTER_FALLBACK_MODELS",
+        "nvidia/nemotron-3-super-120b-a12b:free,nvidia/nemotron-3-ultra-550b-a55b:free",
+    ).split(",")
+    if model.strip() and model.strip() != OPENROUTER_MODEL
+)
+if any(not model.endswith(":free") for model in OPENROUTER_FALLBACK_MODELS):
+    raise ValueError("OPENROUTER_FALLBACK_MODELS must contain only :free model IDs.")
+
+OPENROUTER_SITE_URL = os.getenv(
+    "OPENROUTER_SITE_URL",
+    "http://localhost:5173"
+)
+
+OPENROUTER_APP_NAME = os.getenv(
+    "OPENROUTER_APP_NAME",
+    "FinAI Research Lab"
+)
+
+
+class OpenRouterRateLimitError(RuntimeError):
+    pass
+
+
+if not OPENROUTER_API_KEY:
+    print(
+        "WARNING: OPENROUTER_API_KEY is not configured. "
+        "AI endpoints will fail until it is added to .env."
+    )
+
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ettin-reranker-17m-v1")
 SEC_UA = os.getenv("SEC_USER_AGENT", "FinAI Research Lab contact@example.com")
@@ -35,13 +72,6 @@ EMBEDDINGS = None
 _embedder = None
 _reranker = None
 
-CURATED_MODELS = [
-    {"id": "Qwen/Qwen2.5-7B-Instruct", "label": "Qwen 2.5 7B Instruct"},
-    {"id": "Qwen/Qwen2.5-14B-Instruct", "label": "Qwen 2.5 14B Instruct"},
-    {"id": "meta-llama/Llama-3.1-8B-Instruct", "label": "Llama 3.1 8B Instruct"},
-    {"id": "mistralai/Mistral-7B-Instruct-v0.3", "label": "Mistral 7B Instruct v0.3"},
-]
-
 SYSTEM = """You are FinAI, a rigorous equity research analyst. Use supplied live market data, SEC data and uploaded evidence. Separate verified facts, deterministic calculations, assumptions and analyst interpretation. Never invent numbers, dates, guidance or valuation inputs. Cite source names and timestamps. Five-year outputs are scenarios, not certain predictions. If evidence is missing, state exactly what is missing."""
 
 class ChatRequest(BaseModel):
@@ -49,8 +79,9 @@ class ChatRequest(BaseModel):
     message: str
     model: Optional[str] = None
     top_k: int = 6
-    candidates: int = 3
+    candidates: int = 1
     symbol: Optional[str] = None
+    history: List[Dict[str, str]] = Field(default_factory=list)
 
 class ForecastRequest(BaseModel):
     symbol: str
@@ -105,10 +136,6 @@ def get_reranker():
     return _reranker
 
 
-def hf_client():
-    return InferenceClient(api_key=HF_TOKEN) if HF_TOKEN else None
-
-
 def chunk_text(text: str, chunk_size=1200, overlap=180):
     text = " ".join(text.split())
     out=[]; start=0
@@ -118,6 +145,115 @@ def chunk_text(text: str, chunk_size=1200, overlap=180):
         start=end-overlap
     return out
 
+def openrouter_chat(
+    model: str,
+    messages: List[Dict[str, str]],
+    temperature: float = 0.08,
+    max_tokens: int = 2200,
+):
+    """
+    Send a chat completion request to OpenRouter.
+
+    OpenRouter exposes an OpenAI-compatible /chat/completions endpoint.
+    """
+
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY is not configured."
+        )
+
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": OPENROUTER_SITE_URL,
+        "X-Title": OPENROUTER_APP_NAME,
+    }
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if OPENROUTER_FALLBACK_MODELS:
+        payload["models"] = list(OPENROUTER_FALLBACK_MODELS)
+
+    try:
+        response = requests.post(
+            f"{OPENROUTER_BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=(15, 300),
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+    except requests.HTTPError as e:
+        try:
+            error_body = response.json()
+        except Exception:
+            error_body = response.text
+
+        if response.status_code == 429:
+            raise OpenRouterRateLimitError(
+                "OpenRouter's free-model providers are currently rate-limited, including any configured fallbacks. "
+                "Wait briefly and retry, or add your own provider key at "
+                "https://openrouter.ai/settings/integrations to use provider-specific limits. "
+                "No paid model was selected."
+            ) from e
+
+        raise RuntimeError(
+            f"OpenRouter API error "
+            f"{response.status_code}: {error_body}"
+        ) from e
+
+    except requests.RequestException as e:
+        raise RuntimeError(
+            f"OpenRouter request failed: {e}"
+        ) from e
+
+    except ValueError as e:
+        raise RuntimeError(
+            "OpenRouter returned invalid JSON."
+        ) from e
+
+    choices = data.get("choices", [])
+
+    if not choices:
+        raise RuntimeError(
+            f"OpenRouter returned no choices: {data}"
+        )
+
+    message = choices[0].get("message", {})
+
+    answer = message.get("content", "")
+
+    if isinstance(answer, list):
+        # Some multimodal-compatible responses can return
+        # content blocks.
+        parts = []
+
+        for part in answer:
+            if isinstance(part, dict):
+                text = part.get("text")
+                if text:
+                    parts.append(str(text))
+
+        answer = "\n".join(parts)
+
+    answer = str(answer).strip()
+
+    if not answer:
+        raise RuntimeError(
+            "OpenRouter returned an empty response."
+        )
+
+    if choices[0].get("finish_reason") == "length":
+        answer += "\n\n> Note: The model reached its output limit; this answer may be incomplete."
+
+    return answer
 
 def rebuild_embeddings():
     global EMBEDDINGS
@@ -140,18 +276,120 @@ def context_block(sources):
     return "\n\n".join(f"[SOURCE {i+1} | {s['filename']} | page {s.get('page') or 'n/a'}]\n{s['text']}" for i,s in enumerate(sources))
 
 
-def generate(client, model, user):
-    r=client.chat.completions.create(model=model, messages=[{"role":"system","content":SYSTEM},{"role":"user","content":user}], temperature=0.08, max_tokens=2200)
-    return r.choices[0].message.content.strip()
+def generate(model, user):
+    return openrouter_chat(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": SYSTEM,
+            },
+            {
+                "role": "user",
+                "content": user,
+            },
+        ],
+        temperature=0.08,
+        max_tokens=4096,
+    )
 
+def judge(model, question, answer, sources, market):
 
-def judge(client, model, question, answer, sources, market):
-    prompt=f"""Evaluate the answer 0-100 for factual support, numerical consistency, source attribution, uncertainty and absence of invented data. Compare ONLY with supplied evidence/data. Return JSON only.\nQuestion: {question}\nMarket: {json.dumps(market)[:10000]}\nEvidence: {context_block(sources)}\nAnswer: {answer}\n{{\"score\":0-100,\"reason\":\"one sentence\"}}"""
+    prompt = f"""
+Evaluate the answer from 0-100 for:
+
+1. Factual support
+2. Numerical consistency
+3. Source attribution
+4. Appropriate uncertainty
+5. Absence of invented data
+6. Correct interpretation of supplied market data
+7. Correct interpretation of supplied SEC data
+
+Compare ONLY against the supplied evidence/data.
+
+Do not penalize the answer for information that is simply
+not present in the supplied evidence.
+
+Return JSON only.
+
+Question:
+{question}
+
+Market:
+{json.dumps(market)[:10000]}
+
+Evidence:
+{context_block(sources)}
+
+Answer:
+{answer}
+
+Return exactly:
+
+{{
+    "score": 0,
+    "reason": "one sentence"
+}}
+"""
+
     try:
-        r=client.chat.completions.create(model=model,messages=[{"role":"system","content":"You are a strict financial verification model. JSON only."},{"role":"user","content":prompt}],temperature=0,max_tokens=180)
-        raw=r.choices[0].message.content.strip().replace("```json","").replace("```","").strip(); d=json.loads(raw)
-        return max(0,min(100,int(float(d.get("score",0))))),str(d.get("reason","Verified against supplied evidence."))
-    except Exception as e: return 0,f"Verification unavailable: {type(e).__name__}"
+
+        raw = openrouter_chat(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a strict financial verification model. "
+                        "Return valid JSON only."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": prompt,
+                },
+            ],
+            temperature=0,
+            max_tokens=180,
+        )
+
+        # Remove accidental markdown fences
+        raw = (
+            raw
+            .replace("```json", "")
+            .replace("```", "")
+            .strip()
+        )
+
+        data = json.loads(raw)
+
+        score = max(
+            0,
+            min(
+                100,
+                int(float(data.get("score", 0)))
+            )
+        )
+
+        reason = str(
+            data.get(
+                "reason",
+                "Verified against supplied evidence."
+            )
+        )
+
+        return score, reason
+
+    except OpenRouterRateLimitError as e:
+        return 0, str(e)
+
+    except Exception as e:
+
+        return (
+            0,
+            f"Verification unavailable: {type(e).__name__}"
+        )
 
 
 def yahoo_chart(symbol, range_="1y", interval="1d"):
@@ -182,19 +420,20 @@ def sec_companyfacts(symbol):
 
 
 def sec_values(facts, tags, unit_hint=None, annual_only=False):
-    gaap = facts.get("facts", {}).get("us-gaap", {})
+    company_facts = facts.get("facts", {})
     vals = []
     for tag in tags:
-        obj = gaap.get(tag, {})
-        for unit_name, arr in obj.get("units", {}).items():
-            if unit_hint and unit_hint not in unit_name:
-                continue
-            for x in arr:
-                if x.get("val") is None:
+        for taxonomy in ("us-gaap", "dei"):
+            obj = company_facts.get(taxonomy, {}).get(tag, {})
+            for unit_name, arr in obj.get("units", {}).items():
+                if unit_hint and unit_hint not in unit_name:
                     continue
-                if annual_only and (x.get("fp") != "FY" or x.get("form") not in ("10-K", "10-K/A")):
-                    continue
-                vals.append(x)
+                for x in arr:
+                    if x.get("val") is None:
+                        continue
+                    if annual_only and (x.get("fp") != "FY" or x.get("form") not in ("10-K", "10-K/A")):
+                        continue
+                    vals.append(x)
     return sorted(vals, key=lambda x: (x.get("end", ""), x.get("filed", "")), reverse=True)
 
 
@@ -202,6 +441,47 @@ def latest_sec(facts,tags,unit_hint=None):
     vals=sec_values(facts,tags,unit_hint)
     if not vals: return None
     return parse_float(vals[0].get("val"))
+
+
+def ttm_sec(facts, tags, unit_hint=None):
+    for tag in tags:
+        values=sec_values(facts,[tag],unit_hint)
+        quarterly={}
+        annual=[]
+        for item in values:
+            end=item.get("end")
+            start=item.get("start")
+            if not end or not start:
+                continue
+            try:
+                duration=(datetime.fromisoformat(end)-datetime.fromisoformat(start)).days
+            except ValueError:
+                continue
+            if 70 <= duration <= 110:
+                current=quarterly.get(end)
+                if current is None or item.get("filed","") > current.get("filed",""):
+                    quarterly[end]=item
+            elif 330 <= duration <= 400 and item.get("form") in ("10-K","10-K/A"):
+                annual.append(item)
+
+        recent_quarters=sorted(quarterly.values(),key=lambda item:item["end"])[-4:]
+        if len(recent_quarters)==4:
+            try:
+                quarter_ends=[datetime.fromisoformat(item["end"]) for item in recent_quarters]
+                if 250 <= (quarter_ends[-1]-quarter_ends[0]).days <= 310:
+                    total=sum(float(item["val"]) for item in recent_quarters)
+                    if np.isfinite(total):
+                        return total
+            except (TypeError,ValueError):
+                pass
+
+        if annual:
+            latest_annual=max(annual,key=lambda item:(item.get("end",""),item.get("filed","")))
+            value=parse_float(latest_annual.get("val"))
+            if value is not None:
+                return value
+
+    return None
 
 
 def annual_series(facts,tags,years=6):
@@ -213,9 +493,19 @@ def annual_series(facts,tags,years=6):
     return [{"year":y,"value":by[y]} for y in sorted(by)[-years:]]
 
 
-def get_market_data(symbol):
+CHART_PERIODS = {
+    "5y": ("5y", "1wk"),
+    "1y": ("1y", "1d"),
+    "6m": ("6mo", "1d"),
+    "1w": ("5d", "15m"),
+    "1d": ("1d", "5m"),
+}
+
+
+def get_market_data(symbol, chart_period="1y"):
     symbol=symbol.upper().strip(); retrieved=datetime.now(timezone.utc).isoformat()
-    yahoo=yahoo_chart(symbol,"1y","1d"); meta=yahoo.get("meta",{}); quote=(yahoo.get("indicators",{}).get("quote") or [{}])[0]
+    chart_range, chart_interval = CHART_PERIODS[chart_period]
+    yahoo=yahoo_chart(symbol,chart_range,chart_interval); meta=yahoo.get("meta",{}); quote=(yahoo.get("indicators",{}).get("quote") or [{}])[0]
     timestamps=yahoo.get("timestamp") or []
     price=parse_float(meta.get("regularMarketPrice") or meta.get("previousClose")); prev=parse_float(meta.get("chartPreviousClose") or meta.get("previousClose"))
     change=((price/prev)-1)*100 if price is not None and prev not in (None,0) else None
@@ -224,35 +514,57 @@ def get_market_data(symbol):
         close=(quote.get("close") or [None]*len(timestamps))[i]
         if close is not None: history.append({"timestamp":ts,"close":close,"volume":(quote.get("volume") or [None]*len(timestamps))[i]})
     sec=sec_companyfacts(symbol)
-    revenue=latest_sec(sec,["RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet"])
-    net_income=latest_sec(sec,["NetIncomeLoss"]); assets=latest_sec(sec,["Assets"]); equity=latest_sec(sec,["StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"])
+    revenue=ttm_sec(sec,["RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet"])
+    net_income=ttm_sec(sec,["NetIncomeLoss"]); operating_income=ttm_sec(sec,["OperatingIncomeLoss"])
+    assets=latest_sec(sec,["Assets"]); equity=latest_sec(sec,["StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"])
     shares=latest_sec(sec,["EntityCommonStockSharesOutstanding"]); debt=latest_sec(sec,["LongTermDebtCurrent","LongTermDebtNoncurrent","LongTermDebt"])
     cash=latest_sec(sec,["CashAndCashEquivalentsAtCarryingValue","CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"])
     cfo=latest_sec(sec,["NetCashProvidedByUsedInOperatingActivities"]); capex=latest_sec(sec,["PaymentsToAcquirePropertyPlantAndEquipment"])
     tax=latest_sec(sec,["IncomeTaxExpenseBenefit"]); pretax=latest_sec(sec,["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest","IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"])
-    eps=latest_sec(sec,["EarningsPerShareDiluted","EarningsPerShareBasic"])
-    market_cap=(price*shares) if price is not None and shares is not None else None
+    eps=ttm_sec(sec,["EarningsPerShareDiluted","EarningsPerShareBasic"])
+    market_cap=(price*shares) if price is not None and shares is not None else parse_float(meta.get("marketCap"))
+    pe_ratio=price/eps if price is not None and eps is not None and eps>0 else (market_cap/net_income if market_cap is not None and net_income is not None and net_income>0 else None)
     fcf=(cfo-capex) if cfo is not None and capex is not None else None
-    fundamentals={"Name":meta.get("longName") or meta.get("shortName") or symbol,"Exchange":meta.get("fullExchangeName") or meta.get("exchangeName"),"Currency":meta.get("currency"),"MarketCapitalization":market_cap,"SharesOutstanding":shares,"Debt":debt,"Cash":cash,"EPS":eps,"RevenueTTM":revenue,"NetIncomeTTM":net_income,"FCF":fcf,"ProfitMargin":net_income/revenue if net_income and revenue else None,"ReturnOnAssetsTTM":net_income/assets if net_income and assets else None,"ReturnOnEquityTTM":net_income/equity if net_income and equity else None,"Beta":meta.get("beta"),"52WeekHigh":meta.get("fiftyTwoWeekHigh"),"52WeekLow":meta.get("fiftyTwoWeekLow"),"EffectiveTaxRate":tax/pretax if tax is not None and pretax not in (None,0) else None}
+    beta=beta_from_history(symbol)
+    fundamentals={"Name":meta.get("longName") or meta.get("shortName") or symbol,"Exchange":meta.get("fullExchangeName") or meta.get("exchangeName"),"Currency":meta.get("currency"),"MarketCapitalization":market_cap,"SharesOutstanding":shares,"PERatio":pe_ratio,"Debt":debt,"Cash":cash,"EPS":eps,"RevenueTTM":revenue,"NetIncomeTTM":net_income,"OperatingMarginTTM":operating_income/revenue if operating_income is not None and revenue not in (None,0) else None,"FCF":fcf,"ProfitMargin":net_income/revenue if net_income is not None and revenue not in (None,0) else None,"ReturnOnAssetsTTM":net_income/assets if net_income is not None and assets not in (None,0) else None,"ReturnOnEquityTTM":net_income/equity if net_income is not None and equity not in (None,0) else None,"Beta":beta["value"],"52WeekHigh":meta.get("fiftyTwoWeekHigh"),"52WeekLow":meta.get("fiftyTwoWeekLow"),"EffectiveTaxRate":tax/pretax if tax is not None and pretax not in (None,0) else None}
     rev_hist=annual_series(sec,["RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet"]); ni_hist=annual_series(sec,["NetIncomeLoss"])
     by={r["year"]:{"year":r["year"]} for r in rev_hist}
     for r in rev_hist: by[r["year"]]["revenue"]=r["value"]
     for r in ni_hist: by.setdefault(r["year"],{"year":r["year"]})["net_income"]=r["value"]
-    return {"symbol":symbol,"source":"Yahoo Finance Chart + SEC EDGAR","retrieved_at":retrieved,"quote":{"price":price,"change_percent":change,"volume":(quote.get("volume") or [None])[-1],"latest_trading_day":datetime.fromtimestamp(timestamps[-1],timezone.utc).date().isoformat() if timestamps else None},"fundamentals":fundamentals,"history":history,"financial_history":sorted(by.values(),key=lambda x:x["year"]),"data_quality":{"price":"Yahoo Finance Chart","fundamentals":"SEC XBRL","note":"Yahoo chart data is an unofficial public endpoint and may be delayed; SEC company facts are reported filing data."}}
+    return {"symbol":symbol,"source":"Yahoo Finance Chart + SEC EDGAR","retrieved_at":retrieved,"quote":{"price":price,"change_percent":change,"volume":(quote.get("volume") or [None])[-1],"latest_trading_day":datetime.fromtimestamp(timestamps[-1],timezone.utc).date().isoformat() if timestamps else None},"fundamentals":fundamentals,"history":history,"financial_history":sorted(by.values(),key=lambda x:x["year"]),"data_quality":{"price":"Yahoo Finance Chart","fundamentals":"SEC XBRL","beta":beta,"note":"Yahoo chart data is an unofficial public endpoint and may be delayed; SEC company facts are reported filing data."}}
 
 
 def beta_from_history(symbol):
     try:
-        a=get_market_data(symbol)["history"]; b=yahoo_chart("^GSPC","1y","1d"); q=(b.get("indicators",{}).get("quote") or [{}])[0]; ts=b.get("timestamp") or []
-        bm={ts[i]:q.get("close",[])[i] for i in range(min(len(ts),len(q.get("close",[])))) if q.get("close",[])[i] is not None}; am={x["timestamp"]:x["close"] for x in a}
-        keys=sorted(set(am)&set(bm)); ar=np.array([am[k] for k in keys],float); br=np.array([bm[k] for k in keys],float)
-        if len(ar)<30:return None
-        ra=ar[1:]/ar[:-1]-1; rb=br[1:]/br[:-1]-1; return float(np.cov(ra,rb,ddof=1)[0,1]/np.var(rb,ddof=1))
-    except Exception:return None
+        def daily_closes(chart):
+            timestamps=chart.get("timestamp") or []
+            quote=(chart.get("indicators",{}).get("quote") or [{}])[0]
+            closes=quote.get("close") or []
+            return {
+                datetime.fromtimestamp(timestamp,timezone.utc).date():float(close)
+                for timestamp,close in zip(timestamps,closes)
+                if close is not None and np.isfinite(close) and close > 0
+            }
+
+        asset=daily_closes(yahoo_chart(symbol,"1y","1d"))
+        benchmark=daily_closes(yahoo_chart("^GSPC","1y","1d"))
+        dates=sorted(set(asset)&set(benchmark))
+        if len(dates)<31:
+            return {"value":None,"observations":max(0,len(dates)-1),"method":"1Y daily close returns vs S&P 500","message":"Unavailable: fewer than 30 matched daily returns."}
+        asset_returns=np.array([asset[dates[i]]/asset[dates[i-1]]-1 for i in range(1,len(dates))])
+        market_returns=np.array([benchmark[dates[i]]/benchmark[dates[i-1]]-1 for i in range(1,len(dates))])
+        variance=float(np.var(market_returns,ddof=1))
+        if not np.isfinite(variance) or variance == 0:
+            return {"value":None,"observations":len(asset_returns),"method":"1Y daily close returns vs S&P 500","message":"Unavailable: benchmark returns have no measurable variance."}
+        value=float(np.cov(asset_returns,market_returns,ddof=1)[0,1]/variance)
+        return {"value":value,"observations":len(asset_returns),"method":"1Y daily close returns vs S&P 500","message":"Verified: calculated from matched Yahoo Finance daily closes."}
+    except (requests.RequestException, HTTPException, ValueError, TypeError, OverflowError) as e:
+        return {"value":None,"observations":0,"method":"1Y daily close returns vs S&P 500","message":f"Unavailable: {type(e).__name__} while retrieving market history."}
 
 
 def valuation(symbol, req):
-    m=get_market_data(symbol); f=m["fundamentals"]; price=parse_float(m["quote"]["price"]); beta=parse_float(f.get("Beta")) or beta_from_history(symbol) or 1.0
+    m=get_market_data(symbol); f=m["fundamentals"]; price=parse_float(m["quote"]["price"]); beta=parse_float(f.get("Beta"))
+    if beta is None: raise HTTPException(422,m["data_quality"]["beta"]["message"])
     rf=req.risk_free_rate if req.risk_free_rate is not None else parse_float((yahoo_chart("^TNX","5d","1d").get("meta") or {}).get("regularMarketPrice")); rf=(rf/100 if rf and rf>1 else rf) or 0.04
     market_return=req.market_return; ke=rf+beta*(market_return-rf); tax=req.tax_rate if req.tax_rate is not None else f.get("EffectiveTaxRate") or 0.21; debt=f.get("Debt") or 0; equity=f.get("MarketCapitalization") or 0; total=debt+equity; kd=req.cost_of_debt
     wacc=(equity/total)*ke+(debt/total)*kd*(1-tax) if total else ke
@@ -290,27 +602,192 @@ def bond_calculate(face=1000,coupon=.045,yield_rate=.0482,years=10,freq=2):
     n=int(round(years*freq)); c=face*coupon/freq; y=yield_rate/freq; price=sum(c/(1+y)**t for t in range(1,n+1))+face/(1+y)**n; times=np.arange(1,n+1)/freq; cash=np.array([c]*n); cash[-1]+=face; pv=cash/(1+y)**np.arange(1,n+1); macaulay=float(np.sum(times*pv)/price); modified=macaulay/(1+y); convexity=float(np.sum(cash*np.arange(1,n+1)*(np.arange(1,n+1)+1)/(1+y)**(np.arange(1,n+1)+2))/(freq**2*price)); return {"price":price,"macaulay_duration":macaulay,"modified_duration":modified,"convexity":convexity,"verified":True}
 
 @app.get("/health")
-def health(): return {"status":"ok","market_provider":"Yahoo Finance Chart + SEC EDGAR","hf_configured":bool(HF_TOKEN),"reranker":RERANK_MODEL}
+def health():
+
+    return {
+        "status": "ok",
+        "market_provider": "Yahoo Finance Chart + SEC EDGAR",
+        "ai_provider": "OpenRouter",
+        "openrouter_base_url": OPENROUTER_BASE_URL,
+        "openrouter_model": OPENROUTER_MODEL,
+        "openrouter_configured": bool(OPENROUTER_API_KEY),
+        "reranker": RERANK_MODEL,
+    }
 
 @app.get("/api/models")
-def models(): return {"models":CURATED_MODELS,"source":"curated"}
+def models():
+    return {
+        "models": [{
+            "id": OPENROUTER_MODEL,
+            "label": "Gemma 4 31B (Free)",
+        }],
+        "default_model": OPENROUTER_MODEL,
+        "fallback_models": list(OPENROUTER_FALLBACK_MODELS),
+        "source": "openrouter",
+        "message": None if OPENROUTER_API_KEY else "OPENROUTER_API_KEY is not configured. Add it to backend/.env.",
+    }
+
 
 @app.get("/api/market/company/{symbol}")
-def market_company(symbol): return get_market_data(symbol)
+def market_company(symbol, period="1y"):
+    if period not in CHART_PERIODS:
+        raise HTTPException(400, "Unsupported chart period. Choose 5y, 1y, 6m, 1w, or 1d.")
+    return get_market_data(symbol, period)
 
 @app.post("/api/agent/chat")
 def chat(req: ChatRequest):
-    client=hf_client()
-    if not client: raise HTTPException(503,"HF_TOKEN is not configured.")
-    model=req.model or HF_MODEL; sources=retrieve_and_rerank(req.message,max(1,min(req.top_k,10))); market=get_market_data(req.symbol) if req.symbol else {}
-    prompt=f"Question:\n{req.message}\n\nLIVE DATA:\n{json.dumps(market)[:14000]}\n\nDOCUMENT EVIDENCE:\n{context_block(sources)}\n\nUse only supplied facts. Explain calculations and assumptions."
-    candidates=[]
-    for i in range(max(1,min(req.candidates,3))):
+
+    if not OPENROUTER_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "OPENROUTER_API_KEY is not configured. "
+                "Add it to your .env file."
+            )
+        )
+
+    model = (
+        req.model
+        or OPENROUTER_MODEL
+    )
+    if model != OPENROUTER_MODEL:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only the configured OpenRouter model {OPENROUTER_MODEL} is enabled.",
+        )
+
+    sources = retrieve_and_rerank(
+        req.message,
+        max(1, min(req.top_k, 10))
+    )
+
+    market = (
+        get_market_data(req.symbol)
+        if req.symbol
+        else {}
+    )
+
+    conversation_history = [
+        f"{item['role'].capitalize()}: {item['content'][:4000]}"
+        for item in req.history[-8:]
+        if item.get("role") in {"user", "assistant"}
+        and item.get("content", "").strip()
+    ]
+    history_context = (
+        "\n".join(conversation_history)
+        if conversation_history
+        else "No prior conversation."
+    )
+
+    prompt = f"""
+CONVERSATION HISTORY (for context only):
+{history_context}
+
+CURRENT QUESTION:
+{req.message}
+
+LIVE MARKET DATA:
+{json.dumps(market)[:14000]}
+
+DOCUMENT EVIDENCE:
+{context_block(sources)}
+
+Instructions:
+
+- Use only the supplied facts.
+- Never invent financial figures.
+- Clearly distinguish facts from calculations.
+- Show formulas when calculations matter.
+- State assumptions explicitly.
+- If evidence is missing, say exactly what is missing.
+- Use the latest supplied market data.
+- Treat forecasts as scenarios rather than certainties.
+- Answer every part of the question, but keep the response focused and complete.
+- Format the answer as readable Markdown with descriptive headings and bullet lists.
+- If presenting tabular facts or calculations, use a valid Markdown table: every row must have pipe-delimited cells and a separator row.
+- Keep verified facts to the most relevant figures; do not repeat the entire market-data block.
+- Do not stop mid-sentence or mid-table. If the output limit is reached, clearly state that the response is incomplete.
+- Cite document evidence using [SOURCE X].
+"""
+
+    candidates = []
+
+    number_candidates = 1
+
+    for i in range(number_candidates):
+
         try:
-            ans=generate(client,model,prompt); score,reason=judge(client,req.model or HF_JUDGE_MODEL,req.message,ans,sources,market); candidates.append({"answer":ans,"score":score,"reason":reason})
-        except Exception as e: candidates.append({"answer":f"Generation failed: {e}","score":0,"reason":"Generation failed."})
-    best=max(candidates,key=lambda x:x["score"])
-    return {"answer":best["answer"],"model":model,"accuracy_score":best["score"],"verification_reason":best["reason"],"retrieved_sources":sources,"market_data":market,"candidate_scores":[x["score"] for x in candidates],"rerank_quality":round(float(np.mean([s["rerank_score"] for s in sources])),3) if sources else None}
+
+            answer = generate(
+                model,
+                prompt
+            )
+
+            score, reason = judge(
+                model,
+                req.message,
+                answer,
+                sources,
+                market
+            )
+
+            candidates.append({
+                "answer": answer,
+                "score": score,
+                "reason": reason,
+            })
+
+        except OpenRouterRateLimitError as e:
+            raise HTTPException(
+                status_code=429,
+                detail=str(e),
+            ) from e
+
+        except Exception as e:
+
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenRouter generation failed: {e}"
+            ) from e
+
+    if not candidates:
+        raise HTTPException(
+            status_code=502,
+            detail="No AI candidate was generated."
+        )
+
+    best = max(
+        candidates,
+        key=lambda x: x["score"]
+    )
+
+    return {
+        "answer": best["answer"],
+        "model": model,
+        "provider": "OpenRouter",
+        "accuracy_score": best["score"],
+        "verification_reason": best["reason"],
+        "retrieved_sources": sources,
+        "market_data": market,
+        "candidate_scores": [
+            x["score"]
+            for x in candidates
+        ],
+        "rerank_quality": (
+            round(
+                float(
+                    np.mean([
+                        s["rerank_score"]
+                        for s in sources
+                    ])
+                ),
+                3
+            )
+            if sources
+            else None
+        ),
+    }
+
 
 @app.post("/api/documents/upload")
 async def upload(file: UploadFile=File(...)):
@@ -338,7 +815,7 @@ def backtest(): return {"status":"ready","message":"Use verified historical mark
 def equity_report(req: ReportRequest):
     m=get_market_data(req.symbol); v=req.valuation or valuation(req.symbol,ValuationRequest(symbol=req.symbol,model=req.model)); f=req.forecast or forecast(req.symbol,ForecastRequest(symbol=req.symbol,model=req.model));
     buf=io.BytesIO(); styles=getSampleStyleSheet(); doc=SimpleDocTemplate(buf,pagesize=A4,rightMargin=36,leftMargin=36,topMargin=36,bottomMargin=36)
-    story=[Paragraph(f"FinAI Equity Research Report — {req.symbol.upper()}",styles["Title"]),Spacer(1,8),Paragraph(f"Generated: {datetime.now(timezone.utc).isoformat()} UTC",styles["Normal"]),Paragraph(f"Hugging Face model: {req.model}",styles["Normal"]),Paragraph(f"Market source: Yahoo Finance Chart + SEC EDGAR; retrieved: {m['retrieved_at']}",styles["Normal"]),Spacer(1,12)]
+    story=[Paragraph(f"FinAI Equity Research Report — {req.symbol.upper()}",styles["Title"]),Spacer(1,8),Paragraph(f"Generated: {datetime.now(timezone.utc).isoformat()} UTC",styles["Normal"]),Paragraph(f"AI Model: {req.model}",styles["Normal"]),Paragraph(f"Market source: Yahoo Finance Chart + SEC EDGAR; retrieved: {m['retrieved_at']}",styles["Normal"]),Spacer(1,12)]
     fm=m["fundamentals"]; q=m["quote"]
     rows=[["Metric","Value"],["Price",str(q.get("price"))],["Change %",str(q.get("change_percent"))],["Market cap",str(fm.get("MarketCapitalization"))],["Revenue",str(fm.get("RevenueTTM"))],["Net income",str(fm.get("NetIncomeTTM"))],["FCF",str(fm.get("FCF"))],["EPS",str(fm.get("EPS"))],["ROE",str(fm.get("ReturnOnEquityTTM"))]]
     t=Table(rows,colWidths=[170,300]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#111111")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),.3,colors.grey),("PADDING",(0,0),(-1,-1),5)])); story += [t,Spacer(1,12),Paragraph("AI analysis",styles["Heading2"]),Paragraph((req.answer or "No AI answer supplied.").replace("\n","<br/>"),styles["BodyText"]),Spacer(1,10),Paragraph("Valuation workstation",styles["Heading2"])]
