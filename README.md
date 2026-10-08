@@ -66,7 +66,7 @@ Deploy these as two services from the same GitHub repository. Keep the FastAPI b
    - `OPENROUTER_API_KEY`: your secret key (enter it directly in Render; never commit it).
    - `OPENROUTER_MODEL`: `google/gemma-4-31b-it:free`
    - `OPENROUTER_FALLBACK_MODELS`: `nvidia/nemotron-3-super-120b-a12b:free,nvidia/nemotron-3-ultra-550b-a55b:free`
-   - `FRONTEND_ORIGIN`: the deployed Vercel frontend URL, e.g. `https://your-frontend.vercel.app`
+   - `FRONTEND_ORIGIN`: the deployed Vercel frontend origin, e.g. `https://your-frontend.vercel.app` (no path or trailing slash; comma-separated origins are supported)
    - `OPENROUTER_SITE_URL`: the same frontend URL (optional, but recommended).
 5. Create the service and wait for its first deploy. Confirm `https://your-backend.onrender.com/health` returns JSON with `"status":"ok"`.
 
@@ -76,7 +76,7 @@ The backend uses large ML dependencies and downloads embedding/reranker models w
 
 1. In Vercel, import the same repository as a separate project and set **Root Directory** to `frontend`.
 2. Use the Vite framework preset, build command `npm run build`, and output directory `dist`. The existing [frontend/vercel.json](./frontend/vercel.json) provides the SPA route rewrite.
-3. Add the build-time environment variable `VITE_API_URL=https://your-backend.onrender.com` (no trailing `/api`).
+3. Add the build-time environment variable `VITE_API_URL=https://your-backend.onrender.com` (no trailing slash or `/api`).
 4. Deploy the frontend. Set the exact Vercel production origin in the Render `FRONTEND_ORIGIN` variable and redeploy the backend if necessary.
 5. Test the Equity page and confirm the browser is calling the Render URL for `/api/models` and `/api/market/...`.
 

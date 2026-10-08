@@ -18,8 +18,13 @@ from sentence_transformers import SentenceTransformer, CrossEncoder
 
 load_dotenv()
 app = FastAPI(title="FinAI Research Lab API", version="4.0.0")
-origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
-app.add_middleware(CORSMiddleware, allow_origins=[origin, "http://localhost:5173"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+frontend_origins = {
+    origin.strip().rstrip("/")
+    for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",")
+    if origin.strip()
+}
+frontend_origins.add("http://localhost:5173")
+app.add_middleware(CORSMiddleware, allow_origins=sorted(frontend_origins), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_BASE_URL = os.getenv(

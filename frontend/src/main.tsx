@@ -5,7 +5,7 @@ import {Search,Menu,Bell,Sparkles,LayoutDashboard,FileText,TrendingUp,BarChart3,
 import {AreaChart,Area,LineChart,Line,XAxis,YAxis,CartesianGrid,Tooltip,Legend,ResponsiveContainer} from "recharts";
 import remarkGfm from "remark-gfm";
 import "./styles.css";
-const API=import.meta.env.VITE_API_URL||(import.meta.env.DEV?"http://localhost:8000":"");
+const API=(import.meta.env.VITE_API_URL||(import.meta.env.DEV?"http://localhost:8000":"")).replace(/\/+$/,"");
 const perf=[{m:"Jan",v:100},{m:"Feb",v:103},{m:"Mar",v:101},{m:"Apr",v:108},{m:"May",v:112},{m:"Jun",v:111},{m:"Jul",v:118},{m:"Aug",v:123},{m:"Sep",v:127},{m:"Oct",v:125},{m:"Nov",v:132},{m:"Dec",v:139}];
 const popularCompanies=[["Apple","AAPL"],["Microsoft","MSFT"],["NVIDIA","NVDA"],["Amazon","AMZN"],["Alphabet","GOOGL"],["Meta","META"],["Berkshire Hathaway","BRK-B"],["Broadcom","AVGO"],["Eli Lilly","LLY"],["JPMorgan Chase","JPM"],["Walmart","WMT"],["Exxon Mobil","XOM"],["Visa","V"],["Mastercard","MA"],["Costco","COST"],["Oracle","ORCL"],["Netflix","NFLX"],["Tesla","TSLA"],["Procter & Gamble","PG"],["Johnson & Johnson","JNJ"],["Home Depot","HD"],["AbbVie","ABBV"],["Bank of America","BAC"],["Coca-Cola","KO"]] as const;
 type ChatMessage={role:"user"|"assistant";content:string;accuracy?:number;verification?:string;error?:boolean};
