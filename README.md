@@ -55,7 +55,7 @@ Open `http://localhost:8080`. Compose passes the backend environment file only t
 
 ### Deploy backend to Render and frontend to Vercel
 
-Deploy these as two services from the same GitHub repository. Keep the FastAPI backend on Render: its `sentence-transformers`/PyTorch dependencies are too large for Vercel Functions.
+Deploy these as two services from the same GitHub repository. Keep the FastAPI backend on Render; Vercel serves the frontend.
 
 #### Backend on Render
 
@@ -70,7 +70,7 @@ Deploy these as two services from the same GitHub repository. Keep the FastAPI b
    - `OPENROUTER_SITE_URL`: the same frontend URL (optional, but recommended).
 5. Create the service and wait for its first deploy. Confirm `https://your-backend.onrender.com/health` returns JSON with `"status":"ok"`.
 
-The backend uses large ML dependencies and downloads embedding/reranker models when needed. Use a paid Render instance with enough memory for PyTorch and both models; monitor memory during first use and scale up if it runs out. Render's local filesystem is ephemeral by default. If you want to avoid re-downloading Hugging Face models after restarts, attach a persistent disk mounted at `/var/data` and set `HF_HOME=/var/data/huggingface`. Uploaded document indexes are currently held in process memory, so they are not durable across restarts or reliably shared across multiple instances.
+Document search uses lightweight BM25 keyword ranking; it does not load local embedding or cross-encoder models and does not require Hugging Face downloads. Uploaded document text is still held in process memory, so it is not durable across restarts or shared across multiple instances. PostgreSQL with pgvector can make document storage persistent and shared, but it would not run or reduce the memory used by local transformer models; those models have been removed from the default backend.
 
 #### Frontend on Vercel
 
@@ -90,7 +90,7 @@ The backend uses large ML dependencies and downloads embedding/reranker models w
 4. Review verified company metrics and the SEC annual revenue/net income chart shown beneath them. The Dashboard's research-performance illustration is sample index data, not actual market, ticker, or portfolio performance.
 5. Upload filings if desired.
 6. Ask the equity agent a question using the configured OpenRouter model.
-7. Retrieval + CrossEncoder reranking selects evidence.
+7. BM25 keyword search selects relevant evidence from uploaded documents.
 8. Multiple answer candidates are generated and independently judged.
 9. Deterministic calculations are performed by Python rather than the LLM.
 10. Download the PDF report containing the answer, data provenance, model, timestamps, and verification metadata.

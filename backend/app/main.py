@@ -1,4 +1,6 @@
 import io, json, os, uuid
+import math, re
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -14,7 +16,6 @@ from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
-from sentence_transformers import SentenceTransformer, CrossEncoder
 
 load_dotenv()
 app = FastAPI(title="FinAI Research Lab API", version="4.0.0")
@@ -68,14 +69,9 @@ if not OPENROUTER_API_KEY:
         "AI endpoints will fail until it is added to .env."
     )
 
-EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ettin-reranker-17m-v1")
 SEC_UA = os.getenv("SEC_USER_AGENT", "FinAI Research Lab contact@example.com")
 
 DOCS: List[Dict[str, Any]] = []
-EMBEDDINGS = None
-_embedder = None
-_reranker = None
 
 SYSTEM = """You are FinAI, a rigorous, concise equity research analyst. Use only the supplied live-market data and uploaded evidence. Never invent figures, dates, company guidance, analyst estimates, or valuation assumptions.
 
@@ -137,18 +133,6 @@ def parse_float(v):
         if v is None or v == "": return None
         return float(v)
     except Exception: return None
-
-
-def get_embedder():
-    global _embedder
-    if _embedder is None: _embedder = SentenceTransformer(EMBED_MODEL)
-    return _embedder
-
-
-def get_reranker():
-    global _reranker
-    if _reranker is None: _reranker = CrossEncoder(RERANK_MODEL)
-    return _reranker
 
 
 def chunk_text(text: str, chunk_size=1200, overlap=180):
@@ -270,20 +254,52 @@ def openrouter_chat(
 
     return answer
 
-def rebuild_embeddings():
-    global EMBEDDINGS
-    if not DOCS: EMBEDDINGS=None; return
-    EMBEDDINGS=get_embedder().encode([d["text"] for d in DOCS], normalize_embeddings=True, show_progress_bar=False)
+def tokenize(text):
+    return re.findall(r"[a-z0-9]+", text.casefold())
 
 
-def retrieve_and_rerank(query, top_k=6):
-    if not DOCS or EMBEDDINGS is None: return []
-    qv=get_embedder().encode([query], normalize_embeddings=True, show_progress_bar=False)[0]
-    sims=np.asarray(EMBEDDINGS) @ qv
-    n=min(max(top_k*3, top_k), len(DOCS)); idx=np.argsort(-sims)[:n]
-    scores=get_reranker().predict([(query,DOCS[i]["text"]) for i in idx])
-    ranked=sorted(zip(idx,scores), key=lambda x: float(x[1]), reverse=True)[:top_k]
-    return [{**DOCS[int(i)], "retrieval_score": round(float(sims[int(i)]),4), "rerank_score": round(float(s),4)} for i,s in ranked]
+def retrieve_documents(query, top_k=6):
+    if not DOCS:
+        return []
+
+    query_terms = set(tokenize(query))
+    if not query_terms:
+        return []
+
+    total_documents = len(DOCS)
+    document_frequency = Counter()
+    total_length = 0
+    for document in DOCS:
+        terms = tokenize(document["text"])
+        total_length += len(terms)
+        document_frequency.update(set(terms))
+    average_length = total_length / total_documents or 1
+    ranked = []
+
+    for index, document in enumerate(DOCS):
+        terms = Counter(tokenize(document["text"]))
+        length = sum(terms.values())
+        score = 0.0
+        for term in query_terms:
+            frequency = terms.get(term, 0)
+            if not frequency:
+                continue
+            inverse_frequency = math.log(
+                1 + (total_documents - document_frequency[term] + 0.5)
+                / (document_frequency[term] + 0.5)
+            )
+            score += inverse_frequency * (
+                frequency * 2.2
+                / (frequency + 1.2 * (0.25 + 0.75 * length / average_length))
+            )
+        if score:
+            ranked.append((score, index))
+
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [
+        {**DOCS[index], "retrieval_score": round(score, 4)}
+        for score, index in ranked[:top_k]
+    ]
 
 
 def context_block(sources):
@@ -626,7 +642,7 @@ def health():
         "openrouter_base_url": OPENROUTER_BASE_URL,
         "openrouter_model": OPENROUTER_MODEL,
         "openrouter_configured": bool(OPENROUTER_API_KEY),
-        "reranker": RERANK_MODEL,
+        "document_retrieval": "BM25 lexical search (no local ML models)",
     }
 
 @app.get("/api/models")
@@ -671,7 +687,7 @@ def chat(req: ChatRequest):
             detail=f"Only the configured OpenRouter model {OPENROUTER_MODEL} is enabled.",
         )
 
-    sources = retrieve_and_rerank(
+    sources = retrieve_documents(
         req.message,
         max(1, min(req.top_k, 10))
     )
@@ -789,19 +805,8 @@ Instructions:
             x["score"]
             for x in candidates
         ],
-        "rerank_quality": (
-            round(
-                float(
-                    np.mean([
-                        s["rerank_score"]
-                        for s in sources
-                    ])
-                ),
-                3
-            )
-            if sources
-            else None
-        ),
+        "rerank_quality": None,
+        "retrieval_method": "BM25 lexical search",
     }
 
 
@@ -812,8 +817,8 @@ async def upload(file: UploadFile=File(...)):
         reader=PdfReader(io.BytesIO(data))
         for page_no,page in enumerate(reader.pages,1): chunks += [(page_no,c) for c in chunk_text(page.extract_text() or "")]
     else: chunks=[(None,c) for c in chunk_text(data.decode("utf-8",errors="ignore"))]
-    doc_id=str(uuid.uuid4()); DOCS.extend({"document_id":doc_id,"filename":filename,"page":p,"text":t} for p,t in chunks); rebuild_embeddings()
-    return {"document_id":doc_id,"filename":filename,"size_bytes":len(data),"chunks":len(chunks),"status":"indexed","reranker":RERANK_MODEL}
+    doc_id=str(uuid.uuid4()); DOCS.extend({"document_id":doc_id,"filename":filename,"page":p,"text":t} for p,t in chunks)
+    return {"document_id":doc_id,"filename":filename,"size_bytes":len(data),"chunks":len(chunks),"status":"indexed","retrieval_method":"BM25 lexical search"}
 
 @app.post("/api/forecast/equity")
 def forecast_endpoint(req: ForecastRequest): return forecast(req.symbol,req)
