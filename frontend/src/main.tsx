@@ -12,7 +12,7 @@ type ChatMessage={role:"user"|"assistant";content:string;accuracy?:number;verifi
 type Page="Dashboard"|"Equity"|"Valuation"|"Quant"|"M&A"|"Bonds"|"Reports";
 function Nav(p:any){return <button className={p.active?"nav-item active":"nav-item"} onClick={p.onClick}>{p.icon}<span>{p.label}</span>{p.active&&<ChevronRight size={14}/>}</button>}
 function Head(p:any){return <div className="page-head"><div><div className="eyebrow">{p.eyebrow}</div><h1>{p.title}</h1><p>{p.description}</p></div>{p.action}</div>}
-function Card(p:any){return <section className={`card panel ${p.className||""}`}><div className="panel-head"><div><h3>{p.title}</h3>{p.subtitle&&<span>{p.subtitle}</span>}</div>{p.action}</div>{p.children}</section>}
+function Card(p:any){return <section data-panel-title={p.title} className={`card panel ${p.className||""}`}><div className="panel-head"><div><h3>{p.title}</h3>{p.subtitle&&<span>{p.subtitle}</span>}</div>{p.action}</div>{p.children}</section>}
 function Metric(p:any){return <div className="metric card"><span>{p.label}</span><b>{p.value}</b><small className="positive">{p.sub}</small></div>}
 function compactCurrency(value:any,currency:string){if(value==null)return "Unavailable";return new Intl.NumberFormat(undefined,{style:"currency",currency:currency||"USD",notation:"compact",maximumFractionDigits:2}).format(Number(value))}
 function formatRatio(value:any,digits=1){return value==null?"Unavailable":`${(Number(value)*100).toFixed(digits)}%`}

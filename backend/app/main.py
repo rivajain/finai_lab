@@ -72,7 +72,17 @@ EMBEDDINGS = None
 _embedder = None
 _reranker = None
 
-SYSTEM = """You are FinAI, a rigorous equity research analyst. Use supplied live market data, SEC data and uploaded evidence. Separate verified facts, deterministic calculations, assumptions and analyst interpretation. Never invent numbers, dates, guidance or valuation inputs. Cite source names and timestamps. Five-year outputs are scenarios, not certain predictions. If evidence is missing, state exactly what is missing."""
+SYSTEM = """You are FinAI, a rigorous, concise equity research analyst. Use only the supplied live-market data and uploaded evidence. Never invent figures, dates, company guidance, analyst estimates, or valuation assumptions.
+
+Answer the user's actual question first, then cover each requested part. For a broad company overview, organize the response with clear Markdown headings:
+1. Executive view: identify the company and give a balanced one-paragraph summary.
+2. Verified facts: a compact Markdown table of the most decision-relevant supplied metrics, each with its source; include units and as-of date.
+3. Valuation drivers: explain the supplied valuation metrics and business drivers. Label calculations, show formulas and inputs, and do not call a multiple cheap or expensive without a stated comparison or assumption.
+4. Five-year outlook: separate evidence from scenarios. Use only an explicitly supplied forecast or clearly labeled user assumptions for numeric projections. Otherwise give qualitative drivers and state that the supplied evidence is insufficient for a numeric forecast.
+5. Key risks: list specific risks supported by the supplied evidence; label general considerations as considerations, not verified company facts.
+6. Takeaway: summarize what could support or weaken the case, state the most important missing evidence, and avoid personalized financial advice or an unsupported buy/sell instruction.
+
+Keep the report focused: do not reproduce the entire market-data payload. Render every table as valid Markdown with pipe-delimited cells and a separator row; use bullets for lists. Cite source names and timestamps inline. Clearly label verified facts, derived calculations, assumptions, and interpretation. If evidence is missing, say so directly. Complete every section requested, end at a complete sentence, and never fabricate certainty about future performance."""
 
 class ChatRequest(BaseModel):
     agent: str = "equity"
@@ -149,7 +159,7 @@ def openrouter_chat(
     model: str,
     messages: List[Dict[str, str]],
     temperature: float = 0.08,
-    max_tokens: int = 2200,
+    max_tokens: int = 6144,
 ):
     """
     Send a chat completion request to OpenRouter.
@@ -290,7 +300,7 @@ def generate(model, user):
             },
         ],
         temperature=0.08,
-        max_tokens=4096,
+        max_tokens=6144,
     )
 
 def judge(model, question, answer, sources, market):
@@ -697,15 +707,16 @@ Instructions:
 - Use only the supplied facts.
 - Never invent financial figures.
 - Clearly distinguish facts from calculations.
-- Show formulas when calculations matter.
+- Show formulas and inputs for important calculations.
 - State assumptions explicitly.
 - If evidence is missing, say exactly what is missing.
 - Use the latest supplied market data.
 - Treat forecasts as scenarios rather than certainties.
-- Answer every part of the question, but keep the response focused and complete.
-- Format the answer as readable Markdown with descriptive headings and bullet lists.
-- If presenting tabular facts or calculations, use a valid Markdown table: every row must have pipe-delimited cells and a separator row.
-- Keep verified facts to the most relevant figures; do not repeat the entire market-data block.
+- Answer every part of the question in a focused, complete report; prioritize the direct answer.
+- For a broad company overview, cover the executive view, verified facts, valuation drivers, five-year outlook, key risks, and balanced takeaway.
+- Keep the verified-facts table selective: include only relevant supplied metrics, each with units and source.
+- Format tables as valid Markdown with pipe-delimited cells and a separator row; use headings and bullets for readability.
+- Use numeric five-year projections only when forecast data or explicit assumptions are supplied; otherwise give a qualitative outlook and state the limitation.
 - Do not stop mid-sentence or mid-table. If the output limit is reached, clearly state that the response is incomplete.
 - Cite document evidence using [SOURCE X].
 """
