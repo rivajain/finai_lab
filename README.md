@@ -53,7 +53,34 @@ docker compose up --build -d
 
 Open `http://localhost:8080`. Compose passes the backend environment file only to the backend container; the OpenRouter key is not included in frontend assets. The default port binding is localhost-only. Before internet exposure, configure a TLS-enabled, authenticated reverse proxy and set `FRONTEND_ORIGIN` and `OPENROUTER_SITE_URL` to the public site origin.
 
-For platforms such as Vercel, deploy the frontend and backend separately. Set the frontend's `VITE_API_URL` to the HTTPS backend URL, and configure the backend's `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, and `FRONTEND_ORIGIN` in the hosting provider's server-side environment settings. Do not put the API key in a `VITE_` variable or expose it to browser code.
+### Deploy backend to Render and frontend to Vercel
+
+Deploy these as two services from the same GitHub repository. Keep the FastAPI backend on Render: its `sentence-transformers`/PyTorch dependencies are too large for Vercel Functions.
+
+#### Backend on Render
+
+1. In Render, choose **New → Web Service**, connect `rivajain/finai_lab`, and select the `backend` directory as the **Root Directory**.
+2. Choose **Docker** as the runtime and use `Dockerfile` as the Dockerfile path. The Dockerfile listens on Render's `PORT` (defaulting to port 8000 for local Docker Compose).
+3. Set the health-check path to `/health`.
+4. Add these environment variables in Render's service settings:
+   - `OPENROUTER_API_KEY`: your secret key (enter it directly in Render; never commit it).
+   - `OPENROUTER_MODEL`: `google/gemma-4-31b-it:free`
+   - `OPENROUTER_FALLBACK_MODELS`: `nvidia/nemotron-3-super-120b-a12b:free,nvidia/nemotron-3-ultra-550b-a55b:free`
+   - `FRONTEND_ORIGIN`: the deployed Vercel frontend URL, e.g. `https://your-frontend.vercel.app`
+   - `OPENROUTER_SITE_URL`: the same frontend URL (optional, but recommended).
+5. Create the service and wait for its first deploy. Confirm `https://your-backend.onrender.com/health` returns JSON with `"status":"ok"`.
+
+The backend uses large ML dependencies and downloads embedding/reranker models when needed. Use a paid Render instance with enough memory for PyTorch and both models; monitor memory during first use and scale up if it runs out. Render's local filesystem is ephemeral by default. If you want to avoid re-downloading Hugging Face models after restarts, attach a persistent disk mounted at `/var/data` and set `HF_HOME=/var/data/huggingface`. Uploaded document indexes are currently held in process memory, so they are not durable across restarts or reliably shared across multiple instances.
+
+#### Frontend on Vercel
+
+1. In Vercel, import the same repository as a separate project and set **Root Directory** to `frontend`.
+2. Use the Vite framework preset, build command `npm run build`, and output directory `dist`. The existing [frontend/vercel.json](./frontend/vercel.json) provides the SPA route rewrite.
+3. Add the build-time environment variable `VITE_API_URL=https://your-backend.onrender.com` (no trailing `/api`).
+4. Deploy the frontend. Set the exact Vercel production origin in the Render `FRONTEND_ORIGIN` variable and redeploy the backend if necessary.
+5. Test the Equity page and confirm the browser is calling the Render URL for `/api/models` and `/api/market/...`.
+
+`VITE_API_URL` is embedded into the frontend at build time, so redeploy Vercel after changing it. Never use a `VITE_` name for `OPENROUTER_API_KEY` or place the key in Vercel's frontend project.
 
 ## Equity workflow
 
