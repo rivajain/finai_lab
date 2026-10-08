@@ -19,7 +19,7 @@ Create an OpenRouter API key, then prepare the backend environment file:
 Copy-Item backend\.env.example backend\.env
 ```
 
-Set `OPENROUTER_API_KEY` in `backend\.env`. The default primary model is [`google/gemma-4-31b-it:free`](https://openrouter.ai/google/gemma-4-31b-it:free). If its provider is rate-limited or unavailable, OpenRouter automatically tries the free fallback models in `OPENROUTER_FALLBACK_MODELS`, in order. You can change the comma-separated fallback model IDs there; keep the `:free` suffix to avoid routing fallback requests to paid models. Never commit or expose the API key in frontend code. Free model availability and usage are subject to provider limits and can change; fallback routing improves availability but does not guarantee unlimited inference.
+Set `OPENROUTER_API_KEY` in `backend\.env`. The default primary model is [`google/gemma-4-31b-it:free`](https://openrouter.ai/google/gemma-4-31b-it:free). OpenRouter tries the configured fallback models first, followed by built-in free-model alternatives, then makes up to two automatic retries for rate-limit responses. Configured fallbacks are combined with the built-in list and duplicates are removed. Keep the `:free` suffix on custom models to prevent routing requests to paid models. Never commit or expose the API key in frontend code. Free model availability and usage are subject to provider limits and can change; fallback routing and retries improve availability but do not guarantee unlimited inference.
 
 ### Backend
 
@@ -65,7 +65,7 @@ Deploy these as two services from the same GitHub repository. Keep the FastAPI b
 4. Add these environment variables in Render's service settings:
    - `OPENROUTER_API_KEY`: your secret key (enter it directly in Render; never commit it).
    - `OPENROUTER_MODEL`: `google/gemma-4-31b-it:free`
-   - `OPENROUTER_FALLBACK_MODELS`: `nvidia/nemotron-3-super-120b-a12b:free,nvidia/nemotron-3-ultra-550b-a55b:free`
+   - `OPENROUTER_FALLBACK_MODELS`: `nvidia/nemotron-3-super-120b-a12b:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free,google/gemma-4-26b-a4b-it:free,liquid/lfm-2.5-2.6b:free,thinkingmachines/inkling-small:free`
    - `FRONTEND_ORIGIN`: the deployed Vercel frontend origin, e.g. `https://your-frontend.vercel.app` (no path or trailing slash; comma-separated origins are supported)
    - `OPENROUTER_SITE_URL`: the same frontend URL (optional, but recommended).
 5. Create the service and wait for its first deploy. Confirm `https://your-backend.onrender.com/health` returns JSON with `"status":"ok"`.

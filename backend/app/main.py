@@ -1,5 +1,6 @@
 import io, json, os, uuid
 import math, re
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -37,13 +38,21 @@ OPENROUTER_MODEL = os.getenv(
     "OPENROUTER_MODEL",
     "google/gemma-4-31b-it:free"
 )
+DEFAULT_OPENROUTER_FALLBACK_MODELS = (
+    "nvidia/nemotron-3-super-120b-a12b:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "liquid/lfm-2.5-2.6b:free",
+    "thinkingmachines/inkling-small:free",
+)
+configured_fallback_models = os.getenv("OPENROUTER_FALLBACK_MODELS", "").split(",")
 OPENROUTER_FALLBACK_MODELS = tuple(
-    model.strip()
-    for model in os.getenv(
-        "OPENROUTER_FALLBACK_MODELS",
-        "nvidia/nemotron-3-super-120b-a12b:free,nvidia/nemotron-3-ultra-550b-a55b:free",
-    ).split(",")
-    if model.strip() and model.strip() != OPENROUTER_MODEL
+    dict.fromkeys(
+        model.strip()
+        for model in (*configured_fallback_models, *DEFAULT_OPENROUTER_FALLBACK_MODELS)
+        if model.strip() and model.strip() != OPENROUTER_MODEL
+    )
 )
 if any(not model.endswith(":free") for model in OPENROUTER_FALLBACK_MODELS):
     raise ValueError("OPENROUTER_FALLBACK_MODELS must contain only :free model IDs.")
@@ -177,46 +186,54 @@ def openrouter_chat(
     if OPENROUTER_FALLBACK_MODELS:
         payload["models"] = list(OPENROUTER_FALLBACK_MODELS)
 
-    try:
-        response = requests.post(
-            f"{OPENROUTER_BASE_URL}/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=(15, 300),
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-    except requests.HTTPError as e:
+    for attempt in range(3):
         try:
-            error_body = response.json()
-        except Exception:
-            error_body = response.text
+            response = requests.post(
+                f"{OPENROUTER_BASE_URL}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=(15, 300),
+            )
+            response.raise_for_status()
+            data = response.json()
+            break
 
-        if response.status_code == 429:
-            raise OpenRouterRateLimitError(
-                "OpenRouter's free-model providers are currently rate-limited, including any configured fallbacks. "
-                "Wait briefly and retry, or add your own provider key at "
-                "https://openrouter.ai/settings/integrations to use provider-specific limits. "
-                "No paid model was selected."
+        except requests.HTTPError as e:
+            try:
+                error_body = response.json()
+            except ValueError:
+                error_body = response.text
+
+            if response.status_code == 429:
+                if attempt < 2:
+                    try:
+                        retry_delay = float(response.headers.get("Retry-After", ""))
+                    except ValueError:
+                        retry_delay = 2 ** attempt
+                    time.sleep(min(max(retry_delay, 0), 8))
+                    continue
+
+                raise OpenRouterRateLimitError(
+                    "OpenRouter rate-limited the primary free model and all configured free fallbacks after automatic retries. "
+                    "Try again later, add your own provider key at "
+                    "https://openrouter.ai/settings/integrations, or configure additional available :free models. "
+                    "No paid model was selected."
+                ) from e
+
+            raise RuntimeError(
+                f"OpenRouter API error "
+                f"{response.status_code}: {error_body}"
             ) from e
 
-        raise RuntimeError(
-            f"OpenRouter API error "
-            f"{response.status_code}: {error_body}"
-        ) from e
+        except requests.RequestException as e:
+            raise RuntimeError(
+                f"OpenRouter request failed: {e}"
+            ) from e
 
-    except requests.RequestException as e:
-        raise RuntimeError(
-            f"OpenRouter request failed: {e}"
-        ) from e
-
-    except ValueError as e:
-        raise RuntimeError(
-            "OpenRouter returned invalid JSON."
-        ) from e
+        except ValueError as e:
+            raise RuntimeError(
+                "OpenRouter returned invalid JSON."
+            ) from e
 
     choices = data.get("choices", [])
 
