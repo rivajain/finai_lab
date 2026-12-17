@@ -16,3 +16,6 @@ __pycache__/
 *.pyc
 .git/
 node_modules/
+
+# Uploaded documents and generated reports (FINAI_DATA_DIR)
+backend/data/
