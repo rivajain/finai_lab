@@ -1,0 +1,96 @@
+// Tiny app-wide store: notifications for finished tasks, and the ticker last worked on,
+// so the copilot follows whatever company the user is looking at. No library needed.
+import { useSyncExternalStore } from "react";
+
+export type NoteKind = "success" | "error" | "info";
+export type Note = {
+  id: number;
+  title: string;
+  detail?: string;
+  kind: NoteKind;
+  page?: string;        // page to open when the notification is clicked
+  at: number;
+  read: boolean;
+};
+
+/** The company chosen in AI Equity Research; shown in the sidebar and applied to the other tools. */
+export type ActiveCompany = { symbol: string; name: string; exchange?: string; price?: number | null; changePct?: number | null; marketCap?: number | null; currency?: string };
+
+type State = { notes: Note[]; activeSymbol: string; company: ActiveCompany | null; toast: Note | null; screen: Record<string, string> };
+
+let state: State = { notes: [], activeSymbol: "AAPL", company: null, toast: null, screen: {} };
+const listeners = new Set<() => void>();
+let nextId = 1;
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+const MAX_NOTES = 50;
+
+function set(patch: Partial<State>) {
+  state = { ...state, ...patch };
+  listeners.forEach(l => l());
+}
+
+function subscribe(l: () => void) {
+  listeners.add(l);
+  return () => listeners.delete(l);
+}
+
+export function useStore<T>(select: (s: State) => T): T {
+  return useSyncExternalStore(subscribe, () => select(state));
+}
+
+/** Record a finished task. Shows a toast, adds to the bell, and a desktop alert when the tab is hidden. */
+export function notify(n: { title: string; detail?: string; kind?: NoteKind; page?: string }) {
+  const note: Note = { id: nextId++, kind: "success", ...n, at: Date.now(), read: false };
+  set({ notes: [note, ...state.notes].slice(0, MAX_NOTES), toast: note });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => set({ toast: null }), 5000);
+  if (typeof document !== "undefined" && document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+    try { new Notification(`FinAI · ${note.title}`, { body: note.detail || "" }); } catch { /* some browsers block constructor */ }
+  }
+}
+
+export const dismissToast = () => set({ toast: null });
+export const markAllRead = () => set({ notes: state.notes.map(n => ({ ...n, read: true })) });
+export const markRead = (id: number) => set({ notes: state.notes.map(n => (n.id === id ? { ...n, read: true } : n)) });
+export const clearNotes = () => set({ notes: [] });
+
+export function setActiveSymbol(symbol: string | undefined | null) {
+  const s = (symbol || "").toUpperCase().trim();
+  if (s && s !== state.activeSymbol) set({ activeSymbol: s });
+}
+
+export function setActiveCompany(c: ActiveCompany | null) {
+  set(c ? { company: c, activeSymbol: c.symbol.toUpperCase() } : { company: null });
+}
+export const getActiveCompany = () => state.company;
+
+/**
+ * Short text summary of the results a page is showing, keyed by page and section. The copilot
+ * sends the summaries for the current page with each question so it can explain them.
+ */
+export function setScreenContext(page: string, section: string, summary: string) {
+  set({ screen: { ...state.screen, [`${page}::${section}`]: summary } });
+}
+export function screenContextFor(page: string) {
+  return Object.entries(state.screen)
+    .filter(([k]) => k.startsWith(`${page}::`))
+    .map(([k, v]) => `[${k.split("::")[1]}] ${v}`)
+    .join("\n");
+}
+
+// ---------------------------------------------------------------- UI state shared outside React trees
+
+/** A request from search or the Overview to open a page, optionally with a ticker and an Equity tab. */
+export type OpenRequest = { page: string; symbol?: string; tab?: string; n: number };
+type Ui = { copilotOpen: boolean; page: string; open: OpenRequest | null };
+let ui: Ui = { copilotOpen: false, page: "Dashboard", open: null };
+const uiListeners = new Set<() => void>();
+const setUi = (patch: Partial<Ui>) => { ui = { ...ui, ...patch }; uiListeners.forEach(l => l()); };
+export const getUi = () => ui;
+export const useUi = () => useSyncExternalStore(l => { uiListeners.add(l); return () => uiListeners.delete(l); }, () => ui);
+export const setCopilotOpen = (open: boolean) => setUi({ copilotOpen: open });
+export const toggleCopilot = () => setUi({ copilotOpen: !ui.copilotOpen });
+export const setCurrentPage = (page: string) => setUi({ page });
+let openCount = 0;
+export const requestOpen = (page: string, opts: { symbol?: string; tab?: string } = {}) =>
+  setUi({ open: { page, symbol: opts.symbol?.toUpperCase().trim(), tab: opts.tab, n: ++openCount } });
