@@ -9,19 +9,56 @@
 
 Yahoo's chart endpoint is an unofficial public endpoint, so treat its quotes as potentially delayed and respect provider terms/rate limits. Historical OHLCV comes from the same chart endpoint.
 
-## Setup
+## Running the app locally
 
-### Configure OpenRouter
+You need **Python 3.11 or newer** and **Node.js 20 or newer**. The app runs as two programs, each in its own terminal: the backend (FastAPI, port 8000) and the frontend (Vite, port 5173).
 
-Create an OpenRouter API key, then prepare the backend environment file:
+### 1. Get the code
+
+```bash
+git clone https://github.com/rivajain/finai_lab.git
+cd finai_lab
+```
+
+### 2. Add your keys
+
+Copy the example settings file, then open `backend/.env` and fill it in.
+
+macOS / Linux:
+
+```bash
+cp backend/.env.example backend/.env
+```
+
+Windows (PowerShell):
 
 ```powershell
 Copy-Item backend\.env.example backend\.env
 ```
 
-Set `OPENROUTER_API_KEY` in `backend\.env`. The default primary model is [`google/gemma-4-31b-it:free`](https://openrouter.ai/google/gemma-4-31b-it:free). OpenRouter tries the configured fallback models first, followed by built-in free-model alternatives, then makes up to two automatic retries for rate-limit responses. Configured fallbacks are combined with the built-in list and duplicates are removed. Keep the `:free` suffix on custom models to prevent routing requests to paid models. Never commit or expose the API key in frontend code. Free model availability and usage are subject to provider limits and can change; fallback routing and retries improve availability but do not guarantee unlimited inference.
+| Setting | Needed? | What it is |
+|---|---|---|
+| `OPENROUTER_API_KEY` | **Required** for every AI feature | Free key from https://openrouter.ai/keys |
+| `GROQ_API_KEY` | Recommended | Free key from https://console.groq.com/keys. Checks answers and takes over when OpenRouter's free daily limit (50 requests) runs out |
+| `SEC_CONTACT_EMAIL` | Recommended | Your email. SEC EDGAR asks automated clients to identify themselves; it is sent only to the SEC |
 
-### Backend
+Without an AI key, the data pages (prices, filings, financials, dividends, insiders, Monte Carlo, bonds) still work; anything written by AI (analyst answers, memos, ESG and management assessments) needs `OPENROUTER_API_KEY`. `backend/.env` is git-ignored. Never commit it, and never put a key in a `VITE_` variable or anywhere in the frontend.
+
+The default primary model is [`google/gemma-4-31b-it:free`](https://openrouter.ai/google/gemma-4-31b-it:free). OpenRouter tries the configured fallback models first, followed by built-in free-model alternatives, then makes up to two automatic retries for rate-limit responses. Keep the `:free` suffix on custom models to prevent routing requests to paid models. See *AI providers and rate limits* below for the other options.
+
+### 3. Start the backend (terminal 1)
+
+macOS / Linux:
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+Windows (PowerShell):
 
 ```powershell
 cd backend
@@ -31,17 +68,29 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
-### Frontend
+Run `uvicorn` from inside `backend/`, which is where it reads `.env`. Check it at http://localhost:8000/health: it should return `"status":"ok"`.
 
-In a second PowerShell window:
+### 4. Start the frontend (terminal 2)
 
-```powershell
+```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Open http://localhost:5173.
+### 5. Open the app
+
+Go to http://localhost:5173. You land on the home page; **Open the lab** (or the *Fin AI | Research Lab* wordmark) takes you into the workspace. To begin, open **AI Equity Research**, choose a company and press **GO**.
+
+Next time, skip the installs: activate the virtual environment and run `uvicorn` in one terminal, and `npm run dev` in the other.
+
+### Troubleshooting
+
+- **"Failed to fetch" (Chrome) or "Load failed" (Safari), or no data anywhere:** the backend isn't running, or isn't on port 8000. Check http://localhost:8000/health.
+- **Changed `backend/.env` but nothing changed:** restart the backend. `--reload` reloads code changes, not `.env`.
+- **AI answers say the model is rate-limited:** the free OpenRouter quota is used up for the day. Add `GROQ_API_KEY` (see above).
+- **The frontend runs on a port other than 5173:** set `FRONTEND_ORIGIN=http://localhost:<port>` in `backend/.env` and restart the backend, or the browser will block its requests.
+- **"SEC EDGAR did not respond":** the SEC site was briefly unavailable. Press *Try again*.
 
 ### Docker deployment
 
@@ -84,16 +133,15 @@ Document search uses lightweight BM25 keyword ranking; it does not load local em
 
 ## Equity workflow
 
-1. Enter a ticker such as `AAPL`.
-2. Click **Load live data**.
-3. The backend retrieves market data from Yahoo and US financial facts from SEC EDGAR where available. The price-history chart controls select 5-year, 1-year, 6-month, 1-week, or 1-day views.
-4. Review verified company metrics and the SEC annual revenue/net income chart shown beneath them. The Dashboard's research-performance illustration is sample index data, not actual market, ticker, or portfolio performance.
-5. Upload filings if desired.
-6. Ask the equity agent a question using the configured OpenRouter model.
-7. BM25 keyword search selects relevant evidence from uploaded documents.
-8. Multiple answer candidates are generated and independently judged.
-9. Deterministic calculations are performed by Python rather than the LLM.
-10. Download the PDF report containing the answer, data provenance, model, timestamps, and verification metadata.
+1. Open **AI Equity Research**, choose a company (type a name or ticker such as `AAPL`, or pick a suggestion) and press **GO**. Nothing loads until you do.
+2. The backend retrieves market data from Yahoo and US financial facts from SEC EDGAR where available, and fetches the latest filings automatically. The price-history chart controls select 5-year, 1-year, 6-month, 1-week, or 1-day views.
+3. Review the verified company metrics, then the tabs: Valuation, Financials & health, Dividends, Management & insiders, Forecast, ESG and Documents (see *Equity research tabs* below).
+4. Upload your own documents if desired; they are searched together with the SEC filings, for that company only.
+5. Ask the AI analyst a question using the configured OpenRouter model.
+6. BM25 keyword search selects relevant evidence from the filings and your uploads.
+7. One model writes the answer, citing its sources; a second model checks how well the sources support it.
+8. Deterministic calculations are performed by Python rather than the LLM.
+9. Download the PDF report containing the answer, data provenance, model, timestamps, and verification metadata.
 
 ## Important accuracy note
 
@@ -187,7 +235,7 @@ The script does one warm-up pass first so the recorded pass does not wait on net
 
 ## Equity research tabs and automatic SEC filings
 
-The AI Equity Research page tabs are live. Filings are fetched for the loaded ticker automatically; nothing has to be uploaded for US SEC filers.
+The AI Equity Research page tabs are live. Filings are fetched for the loaded ticker automatically; nothing has to be uploaded for US SEC filers. Companies that do not file with the SEC (and sustainability reports, which are not on EDGAR) still need uploading. Requests to the SEC carry `FinAI Research Lab <SEC_CONTACT_EMAIL>` as the User-Agent, as the SEC asks; `SEC_USER_AGENT` overrides the whole string.
 
 | Tab | What it shows | Source |
 |---|---|---|
@@ -202,7 +250,6 @@ The AI Equity Research page tabs are live. Filings are fetched for the loaded ti
 
 `app/filings.py` picks the latest annual report (10-K, 20-F or 40-F), the latest 10-Q if newer, the latest earnings 8-K (Item 2.02, using its EX-99 press release) and the latest proxy statement (DEF 14A), downloads them under SEC's rate limit and converts the HTML to text (hidden inline-XBRL removed). They are indexed for BM25 search alongside uploads; retrieval only mixes in the requested company's filings. The AI analyst chat fetches them too. Filings for the eight most recently used tickers are kept in memory.
 
-SEC asks automated clients to identify themselves. Put your email in `backend/.env` as `SEC_CONTACT_EMAIL=you@example.com`; the backend sends `FinAI Research Lab you@example.com` as its User-Agent (`SEC_USER_AGENT` overrides the whole string). Companies that do not file with the SEC (and sustainability reports, which are not on EDGAR) still need uploading.
 
 ## Copilot, notifications and live charts
 
