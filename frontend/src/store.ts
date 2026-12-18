@@ -13,12 +13,13 @@ export type Note = {
   read: boolean;
 };
 
-/** The company chosen in AI Equity Research; shown in the sidebar and applied to the other tools. */
-export type ActiveCompany = { symbol: string; name: string; exchange?: string; price?: number | null; changePct?: number | null; marketCap?: number | null; currency?: string };
+/** A company a page is showing, for the sidebar card. Fields left out are looked up by the card. */
+export type ActiveCompany = { symbol: string; name?: string; role?: string; exchange?: string; price?: number | null; changePct?: number | null; marketCap?: number | null; currency?: string };
 
-type State = { notes: Note[]; activeSymbol: string; company: ActiveCompany | null; toast: Note | null; screen: Record<string, string> };
+/** companies: per page, the companies its results are about (M&A has two). Pages stay mounted, so each keeps its own. */
+type State = { notes: Note[]; activeSymbol: string; companies: Record<string, ActiveCompany[]>; toast: Note | null; screen: Record<string, string> };
 
-let state: State = { notes: [], activeSymbol: "AAPL", company: null, toast: null, screen: {} };
+let state: State = { notes: [], activeSymbol: "AAPL", companies: {}, toast: null, screen: {} };
 const listeners = new Set<() => void>();
 let nextId = 1;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -59,10 +60,16 @@ export function setActiveSymbol(symbol: string | undefined | null) {
   if (s && s !== state.activeSymbol) set({ activeSymbol: s });
 }
 
-export function setActiveCompany(c: ActiveCompany | null) {
-  set(c ? { company: c, activeSymbol: c.symbol.toUpperCase() } : { company: null });
+/** Set (or with null, clear) the companies a page is showing. The last one also becomes the copilot's ticker. */
+export function setPageCompanies(page: string, list: ActiveCompany[] | null) {
+  const companies = { ...state.companies };
+  if (list?.length) companies[page] = list.map(c => ({ ...c, symbol: c.symbol.toUpperCase().trim() }));
+  else delete companies[page];
+  set(list?.length ? { companies, activeSymbol: companies[page][companies[page].length - 1].symbol } : { companies });
 }
-export const getActiveCompany = () => state.company;
+/** The companies a page is showing; a stable empty list when none, so selectors don't re-render. */
+const NONE: ActiveCompany[] = [];
+export const pageCompanies = (s: State, page: string) => s.companies[page] || NONE;
 
 /**
  * Short text summary of the results a page is showing, keyed by page and section. The copilot

@@ -3,7 +3,7 @@
 import {useEffect, useMemo, useState, type ReactNode} from "react";
 import {Area, Bar, CartesianGrid, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis} from "recharts";
 import {CountUp, InView, useInView} from "./live";
-import {notify, setActiveSymbol, setScreenContext, useStore} from "./store";
+import {notify, pageCompanies, setPageCompanies, setScreenContext, useStore} from "./store";
 import { NumberField } from "./controls";
 import {fmtMoney, fmtPct, fmtPrice} from "./format";
 
@@ -419,8 +419,6 @@ function PriceSection({r}: {r: PriceResult}) {
 /** The Quant page body: one set of controls, then "What happened" and "What could happen". */
 export function QuantLab() {
   const [symbol, setSymbol] = useState("AAPL");
-  const ctxSym = useStore(st => st.company?.symbol);
-  useEffect(() => { if (ctxSym) setSymbol(ctxSym); }, [ctxSym]); // follow the company chosen in AI Equity Research
   const [lookback, setLookback] = useState("1y");
   const [horizon, setHorizon] = useState(252);
   const [nPaths, setNPaths] = useState(10000);
@@ -433,6 +431,9 @@ export function QuantLab() {
   const [priceError, setPriceError] = useState("");
   const [history, setHistory] = useState<HistoryResult | null>(null);
   const [result, setResult] = useState<PriceResult | null>(null);
+  // The sidebar card's × clears this tab's results too.
+  const has = useStore(st => pageCompanies(st, "Quant").length > 0);
+  useEffect(() => { if (!has) { setHistory(null); setResult(null); setHistoryError(""); setPriceError(""); } }, [has]);
 
   // Mirror the backend's paths x steps budget so the menu never offers a run it would reject.
   const steps = lookback === "5y" ? Math.max(1, Math.round(horizon / 5)) : horizon;
@@ -453,14 +454,14 @@ export function QuantLab() {
     if (hist.status === "fulfilled") setHistory(hist.value); else { setHistory(null); setHistoryError(String(hist.reason?.message || hist.reason)); }
     if (sim.status === "fulfilled") setResult(sim.value); else { setResult(null); setPriceError(String(sim.reason?.message || sim.reason)); }
     setLoading(false);
-    const sym = symbol.toUpperCase();
+    const sym = symbol.toUpperCase().trim();
+    setPageCompanies("Quant", hist.status === "fulfilled" || sim.status === "fulfilled" ? [{symbol: (sim.status === "fulfilled" && (sim.value as any).symbol) || sym}] : null);
     if (hist.status === "fulfilled") {
       const h = hist.value as any;
       setScreenContext("Quant", "Historical performance", JSON.stringify({symbol: sym, lookback, start: h.start, end: h.end, total_return: h.total_return, annual_return: h.annual_return, volatility: h.volatility, sharpe_ratio: h.sharpe_ratio, max_drawdown: h.max_drawdown}));
     }
     if (sim.status === "fulfilled") {
       const r = sim.value as any;
-      setActiveSymbol(r.symbol);
       setScreenContext("Quant", "Monte Carlo price simulation", JSON.stringify({symbol: r.symbol, start_price: r.start_price, horizon_days: r.horizon_days, n_paths: r.n_paths, method: r.method, drift: r.drift, terminal_percentiles: r.terminal?.percentiles, risk: r.risk, max_drawdown: r.max_drawdown}));
       notify({title: `Simulation ready · ${r.symbol}`, detail: `${r.n_paths.toLocaleString()} paths · ${Math.round(r.risk.prob_loss * 100)}% chance of a loss over ${r.horizon_days} trading days`, page: "Quant"});
     } else {
@@ -522,6 +523,8 @@ export function DcfMonteCarlo(p: DcfProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<DcfResult | null>(null);
+  const has = useStore(st => pageCompanies(st, p.page || "Valuation").length > 0);
+  useEffect(() => { if (!has) { setResult(null); setError(""); } }, [has]);
   const reduce = typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
   async function run() {
@@ -536,6 +539,7 @@ export function DcfMonteCarlo(p: DcfProps) {
       });
       setResult(res);
       const d = res as any, page = p.page || "Valuation", vps = d.value_per_share;
+      setPageCompanies(page, [{symbol: p.symbol}]);
       setScreenContext(page, "Monte Carlo DCF", JSON.stringify({symbol: p.symbol, n_sims: d.n_sims, value_per_share: vps, prob_above_current_price: d.prob_above_current_price, driver_rank_correlations: d.driver_rank_correlations}));
       notify({title: `Monte Carlo DCF ready · ${p.symbol.toUpperCase()}`, detail: `Typical value ${Number(vps?.percentiles?.p50).toFixed(2)} · ${Math.round((d.prob_above_current_price ?? 0) * 100)}% of runs above today's price`, page});
     } catch (e) {

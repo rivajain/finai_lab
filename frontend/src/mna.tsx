@@ -5,7 +5,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { ArrowRight, Check, CircleAlert, FileText, Upload } from "lucide-react";
 import { ACCENT, InView, MUTED, TOOLTIP, activeDot, draw } from "./live";
-import { notify, setActiveSymbol, setScreenContext } from "./store";
+import { notify, pageCompanies, setPageCompanies, setScreenContext, useStore } from "./store";
 import { uploadFiles, UploadUsage } from "./library";
 import { NumberField } from "./controls";
 import { CitedMarkdown, SourceList } from "./cite";
@@ -164,6 +164,9 @@ export function MandALab({ Head, Card }: { Head: any; Card: any }) {
   const [uploads, setUploads] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const [model, setModel] = useState("");
+  // The sidebar cards' × clears the deal and everything built on it.
+  const has = useStore(s => pageCompanies(s, "M&A").length > 0);
+  useEffect(() => { if (!has) { setAn(null); setMemo(null); setMemoError(""); setPdfDone(false); } }, [has]);
   const refs = [useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null)];
   useEffect(() => { fetch(API + "/api/models").then(r => r.json()).then(d => setModel(d.default_model || "")).catch(() => {}); }, []);
 
@@ -184,7 +187,7 @@ export function MandALab({ Head, Card }: { Head: any; Card: any }) {
       });
       if (memo && (memo.acquirer !== d.acquirer.symbol || memo.target !== d.target.symbol)) setMemo(null);
       setAn(d); setPdfDone(false);
-      setActiveSymbol(d.target.symbol);
+      setPageCompanies("M&A", [{ symbol: d.acquirer.symbol, name: d.acquirer.name, role: "Acquirer" }, { symbol: d.target.symbol, name: d.target.name, role: "Target" }]);
       const acc = d.accretion;
       setScreenContext("M&A", `${d.acquirer.symbol} acquiring ${d.target.symbol}`, JSON.stringify({ deal: d.deal, accretion: acc, assumptions: d.assumptions, warnings: d.warnings, findings: Object.fromEntries(Object.entries(d.diligence).map(([k, v]: any) => [k, v.findings.map((f: any) => f.text)])) }));
       notify({ title: `Deal analysis ready · ${d.acquirer.symbol} / ${d.target.symbol}`, detail: `${pct(acc.accretion, 1, true)} EPS in year one (${acc.verdict})`, page: "M&A" });

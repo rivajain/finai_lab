@@ -1677,6 +1677,42 @@ def company_logo(symbol: str):
     return Response(content=hit[0], media_type=hit[1], headers={"Cache-Control": "public, max-age=604800"})
 
 
+@app.get("/api/quote/{symbol}")
+def company_quote(symbol: str):
+    """Name, listing, price, day change and market cap for the sidebar company card.
+    One 5-day price request plus the (cached) SEC share count: much lighter than /api/market/company."""
+    sym = symbol.upper().strip()
+    if not re.fullmatch(r"[A-Z0-9.\-^=]{1,15}", sym):
+        raise HTTPException(400, "Invalid symbol")
+
+    def load():
+        y = yahoo_chart(sym, "5d", "1d")
+        meta = y.get("meta", {})
+        closes = ((y.get("indicators", {}).get("quote") or [{}])[0].get("close") or [])
+        price = parse_float(meta.get("regularMarketPrice") or meta.get("previousClose"))
+        prev = previous_close(sym, meta, closes, "1d")
+        shares = None
+        try:
+            sec = sec_companyfacts(sym)
+            shares = latest_sec(sec, ["EntityCommonStockSharesOutstanding"])
+            if shares is None:  # same fallback as the Equity page: diluted EPS implies the count
+                ni, eps = ttm_sec(sec, ["NetIncomeLoss"]), ttm_sec(sec, ["EarningsPerShareDiluted", "EarningsPerShareBasic"])
+                shares = ni / eps if ni is not None and eps else None
+        except HTTPException:
+            pass  # SEC down or no filings: fall back to Yahoo's figure below
+        return {
+            "symbol": sym,
+            "name": meta.get("longName") or meta.get("shortName") or sym,
+            "exchange": meta.get("fullExchangeName") or meta.get("exchangeName"),
+            "currency": meta.get("currency"),
+            "price": price,
+            "change_percent": ((price / prev) - 1) * 100 if price is not None and prev not in (None, 0) else None,
+            "market_cap": price * shares if price is not None and shares else parse_float(meta.get("marketCap")),
+        }
+
+    return ttl_cached(f"quote:{sym}", 60, load)
+
+
 @app.get("/api/market/company/{symbol}")
 def market_company(symbol, period="1y"):
     if period not in CHART_PERIODS:
