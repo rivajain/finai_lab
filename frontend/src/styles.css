@@ -731,6 +731,16 @@ input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-
 .co-logo img{width:78%;height:78%;object-fit:contain}
 .co-logo-mono{background:#1a0a0e;border:1px solid #3f1d24;color:#fda4af;font-family:var(--f-ui);font-size:13px;font-weight:700;letter-spacing:.04em}
 .ctx-price{color:#e4e4e7}
+div.ctx-main{cursor:default}div.ctx-main:hover{background:none}
+/* M&A: acquirer and target as two square tiles */
+.ctx-squares{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:7px 7px 6px}
+.ctx-square{display:flex;flex-direction:column;gap:1px;min-width:0;aspect-ratio:1;padding:6px 7px;border:1px solid #232329;border-radius:8px;background:#121216;color:inherit;text-align:left;font:inherit;overflow:hidden}
+button.ctx-square{cursor:pointer}button.ctx-square:hover{background:#17171c;border-color:#34343c}
+.ctx-sq-top{display:flex;align-items:flex-start;justify-content:space-between;gap:4px;margin-bottom:4px}
+.ctx-sq-top small{font-family:var(--f-ui);font-size:8.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#fda4af}
+.ctx-square b{font-family:var(--f-ui);font-size:11.5px;line-height:14px;font-weight:600;color:#fafafa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ctx-square .ctx-line{font-size:9.5px;line-height:12.5px;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ctx-pair .ctx-close{top:auto;bottom:3px}
 
 /* Home hero: recording of the real app */
 .hp-hero-art{flex-direction:column;justify-content:center;padding:48px max(32px,calc((100vw - 1280px)/2)) 48px 40px}

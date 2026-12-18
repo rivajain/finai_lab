@@ -633,3 +633,22 @@ def test_market_data_survives_an_sec_outage(monkeypatch):
     monkeypatch.setattr(main, "beta_from_history", lambda s: {"value": None})
     d = main.get_market_data("ZZZ", "1y")
     assert d["quote"]["price"] == 10.0 and d["fundamentals"]["RevenueTTM"] is None
+
+
+def test_quote_for_the_sidebar_card(monkeypatch):
+    calls = []
+    def fake_chart(s, r, i):
+        calls.append((s, r, i))
+        return {"meta": {"regularMarketPrice": 110.0, "longName": "Quote Co", "fullExchangeName": "NasdaqGS", "currency": "USD"},
+                "indicators": {"quote": [{"close": [95.0, 100.0, 110.0]}]}}
+    monkeypatch.setattr(main, "yahoo_chart", fake_chart)
+    monkeypatch.setattr(main, "sec_companyfacts", lambda s: {"facts": {"dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+        {"val": 1000, "end": "2026-10-01", "filed": "2026-10-20", "form": "10-Q", "fy": 2026, "fp": "Q3"}]}}}}})
+    c = TestClient(main.app)
+    q = c.get("/api/quote/qtco").json()
+    assert q["symbol"] == "QTCO" and q["name"] == "Quote Co" and q["exchange"] == "NasdaqGS"
+    assert q["price"] == 110.0 and q["change_percent"] == pytest.approx(10.0)  # vs yesterday's 100, not the 5-day start
+    assert q["market_cap"] == pytest.approx(110_000.0)
+    c.get("/api/quote/QTCO")
+    assert len(calls) == 1  # cached for a minute
+    assert c.get("/api/quote/bad$sym").status_code == 400
