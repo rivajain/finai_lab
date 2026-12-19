@@ -652,3 +652,70 @@ def test_quote_for_the_sidebar_card(monkeypatch):
     c.get("/api/quote/QTCO")
     assert len(calls) == 1  # cached for a minute
     assert c.get("/api/quote/bad$sym").status_code == 400
+
+
+# ---------------------------------------------------------------- a Gemini key instead of OpenRouter
+GEMINI = {"name": "Google Gemini", "base_url": "https://g.example/openai", "key": "k", "model": "gemini-3.8-flash", "reasoning_effort": "low"}
+
+
+class _Reply:
+    def __init__(self, status, content="ok"):
+        self.status_code, self.ok, self.text = status, status < 400, "overloaded"
+        self._body = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+
+    def json(self):
+        return self._body
+
+
+def test_gemini_gets_low_thinking_and_no_temperature(monkeypatch):
+    """Gemini 3.5+ deprecates temperature, and its thinking counts against max_tokens."""
+    sent = []
+    monkeypatch.setattr(main.requests, "post", lambda url, json=None, **k: sent.append(json) or _Reply(200))
+    main.provider_chat(GEMINI, [{"role": "user", "content": "q"}], temperature=0.08, max_tokens=1024)
+    main.provider_chat({**GEMINI, "name": "Groq", "model": "openai/gpt-oss-120b", "reasoning_effort": None}, [], temperature=0.08)
+    assert "temperature" not in sent[0] and sent[0]["reasoning_effort"] == "low" and sent[0]["max_tokens"] == 1024
+    assert sent[1]["temperature"] == 0.08 and "reasoning_effort" not in sent[1]
+    assert main.takes_temperature("gemini-2.5-flash") and not main.takes_temperature("gemini-4-neon")
+
+
+def test_overloaded_provider_is_retried(monkeypatch):
+    monkeypatch.setattr(main, "PROVIDER_RETRY_WAITS", (0, 0))
+    replies = [_Reply(503), _Reply(200, "answer")]
+    monkeypatch.setattr(main.requests, "post", lambda *a, **k: replies.pop(0))
+    assert main.provider_chat(GEMINI, []) == "answer"
+    monkeypatch.setattr(main.requests, "post", lambda *a, **k: _Reply(503))
+    with pytest.raises(RuntimeError, match="overloaded"):
+        main.provider_chat(GEMINI, [])
+
+
+def test_a_gemini_key_alone_runs_the_ai(monkeypatch):
+    """No OpenRouter key: Gemini answers, and nothing tells the user OpenRouter is missing."""
+    monkeypatch.setattr(main, "OPENROUTER_API_KEY", None)
+    monkeypatch.setattr(main, "EXTRA_PROVIDERS", [GEMINI])
+    d = main.models()
+    assert d["message"] is None and d["primary"] == "Google Gemini"
+    assert "Google Gemini" in d["models"][0]["detail"] and "OpenRouter" not in str(d["models"])
+    assert main.check_ai_choice("auto") == "auto"
+    monkeypatch.setattr(main, "provider_chat", lambda p, *a, **k: f"from {p['name']}")
+    assert main.openrouter_chat("auto", []) == "from Google Gemini"
+
+    def down(*a, **k):
+        raise RuntimeError("Google Gemini is overloaded right now (HTTP 503). Try again in a minute.")
+    monkeypatch.setattr(main, "provider_chat", down)
+    with pytest.raises(RuntimeError) as e:
+        main.openrouter_chat("auto", [])
+    assert "overloaded" in str(e.value) and "OPENROUTER" not in str(e.value)
+    monkeypatch.setattr(main, "_index_snapshot", lambda *a: {"error": "offline in tests"})
+    roles = {p["name"]: p["role"] for p in main.overview()["status"]["providers"]}
+    assert roles["Google Gemini"] == "main" and roles["OpenRouter"] == "unused"
+
+
+def test_blank_sec_contact_email_still_sends_a_user_agent(monkeypatch):
+    """SEC_CONTACT_EMAIL left empty: a placeholder agent is sent, and the setup panel flags it."""
+    assert main.sec_user_agent("") == "FinAI Research Lab contact@example.com"
+    assert main.sec_user_agent("me@uni.ie") == "FinAI Research Lab me@uni.ie"
+    assert main.sec_user_agent("me@uni.ie", "Custom Agent x@y.z") == "Custom Agent x@y.z"
+    monkeypatch.setattr(main, "SEC_CONTACT_EMAIL", "")
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.setattr(main, "_index_snapshot", lambda *a: {"error": "offline in tests"})
+    assert main.overview()["status"]["sec_contact_set"] is False

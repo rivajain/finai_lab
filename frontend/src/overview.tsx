@@ -256,8 +256,8 @@ export function Overview({ go, Head }: { go: (p: string) => void; Head: any }) {
       <section className="card panel ov-status">
         <div className="ov-section-head"><h3><TrendingUp size={15} /> Setup</h3><span>What this copy of the app can use</span></div>
         {!data ? <div className="ov-skel" style={{ height: 150 }} /> : <ul>
-          <StatusRow ok={!!main?.configured} label="AI analyst (OpenRouter)" detail={main?.configured ? `Free model ${main.model}` : "Add OPENROUTER_API_KEY to backend/.env and restart the backend."} />
-          <StatusRow ok={backups.length > 0} warn label="Backup AI for rate limits" detail={backups.length ? `${backups.map(b => b.name).join(", ")}: used when OpenRouter is busy, and to check answers` : "Add a free GROQ_API_KEY or GEMINI_API_KEY to backend/.env so answers keep working when OpenRouter's free quota runs out."} />
+          <StatusRow ok={!!main?.configured} label={`AI analyst (${main?.name || "OpenRouter"})`} detail={main?.configured ? (main.name === "OpenRouter" ? `Free model ${main.model}` : `Model ${main.model}`) : "Add OPENROUTER_API_KEY, GROQ_API_KEY or GEMINI_API_KEY to backend/.env and restart the backend."} />
+          <StatusRow ok={backups.length > 0} warn label="Backup AI for rate limits" detail={backups.length ? `${backups.map(b => b.name).join(", ")}: used when ${main?.name || "the main provider"} is busy, and to check answers` : `Add a second key (${providers.filter(p => !p.configured && p.name !== main?.name).map(p => KEY_NAMES[p.name] || p.name).slice(0, 2).join(" or ") || "GROQ_API_KEY"}) to backend/.env so answers keep working when ${main?.name || "the main provider"} is busy, and are checked by a different model.`} />
           <StatusRow ok={!!marketsOk} label="Market data (Yahoo Finance)" detail={marketsOk ? "Live prices, delayed" : "Yahoo did not respond. Prices and charts may fail; try again shortly."} />
           <StatusRow ok={!!data.status.sec_contact_set} label="SEC filings (EDGAR)" detail={data.status.sec_contact_set ? "Contact email set, as SEC requires" : "Add SEC_CONTACT_EMAIL=you@example.com to backend/.env, or SEC may block filing downloads."} />
         </ul>}
@@ -268,6 +268,8 @@ export function Overview({ go, Head }: { go: (p: string) => void; Head: any }) {
 
 // ---------------------------------------------------------------- sidebar AI status
 
+const KEY_NAMES: Record<string, string> = { OpenRouter: "OPENROUTER_API_KEY", Groq: "GROQ_API_KEY", "Google Gemini": "GEMINI_API_KEY", Cerebras: "CEREBRAS_API_KEY" };
+
 /** Live status of the AI providers, for the bottom of the sidebar. Rechecked every five minutes. */
 export function AiStatus({ onOpen }: { onOpen: () => void }) {
   const [d, setD] = useState<any>(null);
@@ -276,15 +278,17 @@ export function AiStatus({ onOpen }: { onOpen: () => void }) {
     const load = () => fetch(API + "/api/models").then(r => r.json()).then(x => { setD(x); setDown(false); }).catch(() => setDown(true));
     load(); const t = setInterval(load, 300_000); return () => clearInterval(t);
   }, []);
-  const main = d && !d.message;
-  const backups: string[] = (d?.extra_providers || []).map((p: any) => p.name);
-  const names = [main ? "OpenRouter" : null, ...backups].filter(Boolean) as string[];
+  // The provider that answers first: OpenRouter when it has a key, otherwise the first other key.
+  const primary: string | null = d ? (d.primary ?? (d.message ? null : "OpenRouter")) : null;
+  const main = !!primary;
+  const backups: string[] = (d?.extra_providers || []).map((p: any) => p.name).filter((n: string) => n !== primary);
+  const names = [primary, ...backups].filter(Boolean) as string[];
   const state = down ? "bad" : !d ? "wait" : names.length ? (main && backups.length ? "ok" : "warn") : "bad";
   const title = down ? "Backend offline" : !d ? "Checking AI…" : !names.length ? "AI not set up" : "AI ready";
   const detail = down ? "Start the backend on port 8000"
     : !d ? "" : !names.length ? "Add an API key to backend/.env"
     : `${names.join(" + ")}${main && !backups.length ? " · no backup" : ""}`;
-  const tip = d ? [main ? `OpenRouter: ${d.default_model}` : "OpenRouter: no key", ...(d.extra_providers || []).map((p: any) => `${p.name}: ${p.model} (backup)`)].join("\n") + "\n\nClick for the setup check on Overview." : title;
+  const tip = d ? [primary === "OpenRouter" ? `OpenRouter: ${d.default_model}` : "OpenRouter: no key", ...(d.extra_providers || []).map((p: any) => `${p.name}: ${p.model} (${p.name === primary ? "main" : "backup"})`)].join("\n") + "\n\nClick for the setup check on Overview." : title;
   return <button className={`router-status ai-status ${state}`} onClick={onOpen} title={tip} aria-label={`${title}. ${detail}. Open setup check`}>
     <span className="dot" aria-hidden /><div><b>{title}</b><small>{detail}</small></div>
   </button>;

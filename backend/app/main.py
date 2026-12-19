@@ -107,17 +107,19 @@ class OpenRouterRateLimitError(RuntimeError):
     pass
 
 
-if not OPENROUTER_API_KEY:
-    print(
-        "WARNING: OPENROUTER_API_KEY is not configured. "
-        "AI endpoints will fail until it is added to .env."
-    )
-
 SEC_APP_NAME = "FinAI Research Lab"
 # SEC fair-access policy: automated clients must send "<app name> <contact email>".
 # SEC_USER_AGENT overrides everything; otherwise the app name is joined to SEC_CONTACT_EMAIL.
 SEC_CONTACT_EMAIL = os.getenv("SEC_CONTACT_EMAIL", "").strip()
-SEC_UA = os.getenv("SEC_USER_AGENT", "").strip() or f"{SEC_APP_NAME} {SEC_CONTACT_EMAIL or 'contact@example.com'}"
+
+
+def sec_user_agent(contact: str, override: str = "") -> str:
+    """The User-Agent sent to SEC EDGAR. A blank contact falls back to a placeholder address,
+    so filings still download (tested 19 Dec 2026) but SEC cannot reach the operator."""
+    return override or f"{SEC_APP_NAME} {contact or 'contact@example.com'}"
+
+
+SEC_UA = sec_user_agent(SEC_CONTACT_EMAIL, os.getenv("SEC_USER_AGENT", "").strip())
 
 DOCS: List[Dict[str, Any]] = []
 
@@ -277,11 +279,17 @@ EXTRA_PROVIDERS_ALL = (
     {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "key": os.getenv("GROQ_API_KEY", "").strip(),
      "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip(), "max_prompt_chars": int(os.getenv("GROQ_MAX_PROMPT_CHARS", "22000"))},
     {"name": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "key": os.getenv("GEMINI_API_KEY", "").strip(),
-     "model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()},
+     "model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
+     # Gemini 3 always thinks, and thinking counts against max_tokens: "low" leaves the room for the answer.
+     "reasoning_effort": os.getenv("GEMINI_REASONING_EFFORT", "low").strip()},
     {"name": "Cerebras", "base_url": "https://api.cerebras.ai/v1", "key": os.getenv("CEREBRAS_API_KEY", "").strip(),
      "model": os.getenv("CEREBRAS_MODEL", "gpt-oss-120b").strip()},
 )
 EXTRA_PROVIDERS = [p for p in EXTRA_PROVIDERS_ALL if p["key"]]  # only the ones with a key are used
+
+if not OPENROUTER_API_KEY and not EXTRA_PROVIDERS:
+    print("WARNING: no AI key is configured (OPENROUTER_API_KEY, GROQ_API_KEY or GEMINI_API_KEY). "
+          "AI endpoints will fail until one is added to backend/.env.")
 
 _LAST_PROVIDER = threading.local()
 
@@ -304,14 +312,20 @@ def model_label(model_id: str) -> str:
 
 def model_choices():
     """What the model picker offers. 'auto' is the default: the configured free model, its fallbacks, then backups."""
-    out = [{"id": AUTO_MODEL, "label": "Automatic (recommended)",
-            "detail": f"{model_label(OPENROUTER_MODEL)} on OpenRouter; if it is busy, other free models"
-                      + (f", then {', '.join(p['name'] for p in EXTRA_PROVIDERS)}" if EXTRA_PROVIDERS else "")}]
+    if OPENROUTER_API_KEY or not EXTRA_PROVIDERS:
+        auto = (f"{model_label(OPENROUTER_MODEL)} on OpenRouter; if it is busy, other free models"
+                + (f", then {', '.join(p['name'] for p in EXTRA_PROVIDERS)}" if EXTRA_PROVIDERS else ""))
+    else:
+        first, *rest = EXTRA_PROVIDERS
+        auto = f"{model_label(first['model'])} on {first['name']}" + (f"; if it is busy, {', '.join(p['name'] for p in rest)}" if rest else "")
+    out = [{"id": AUTO_MODEL, "label": "Automatic (recommended)", "detail": auto}]
     if OPENROUTER_API_KEY:
         for m in dict.fromkeys([OPENROUTER_MODEL, *OPENROUTER_FALLBACK_MODELS]):
             out.append({"id": m, "label": f"{model_label(m)} · OpenRouter", "detail": f"{m}, free tier; falls back if busy"})
     for p in EXTRA_PROVIDERS:
-        out.append({"id": f"provider:{p['name']}", "label": f"{model_label(p['model'])} · {p['name']}", "detail": f"{p['model']} on {p['name']}; falls back to OpenRouter if busy"})
+        others = [q["name"] for q in EXTRA_PROVIDERS if q is not p] + (["OpenRouter"] if OPENROUTER_API_KEY else [])
+        out.append({"id": f"provider:{p['name']}", "label": f"{model_label(p['model'])} · {p['name']}",
+                    "detail": f"{p['model']} on {p['name']}" + (f"; falls back to {', '.join(others)} if busy" if others else "")})
     return out
 
 
@@ -333,7 +347,7 @@ def check_ai_choice(choice):
     the failover in openrouter_chat then moves to whatever provider is up."""
     choice=(choice or "").strip() or AUTO_MODEL
     if not OPENROUTER_API_KEY and not EXTRA_PROVIDERS:
-        raise HTTPException(503,"No AI provider is configured. Add OPENROUTER_API_KEY or GROQ_API_KEY to backend/.env.")
+        raise HTTPException(503,"No AI provider is configured. Add OPENROUTER_API_KEY, GROQ_API_KEY or GEMINI_API_KEY to backend/.env.")
     if choice not in {c["id"] for c in model_choices()} and choice not in (OPENROUTER_MODEL,*OPENROUTER_FALLBACK_MODELS):
         raise HTTPException(400,"That AI model is not available. Pick one from the list.")
     return choice
@@ -371,16 +385,34 @@ def fit_messages(messages, max_chars):
     return out
 
 
+PROVIDER_RETRY_WAITS = (3, 8)  # seconds to wait before retrying an overloaded provider (HTTP 5xx)
+
+
+def takes_temperature(model: str) -> bool:
+    """False for Gemini 3.5 and later, which deprecate temperature and may reject it in future."""
+    return not re.match(r"gemini-(3\.[5-9]|[4-9])", model or "")
+
+
 def provider_chat(provider, messages, temperature=0.08, max_tokens=6144):
     """One chat completion from an extra OpenAI-compatible provider."""
     messages = fit_messages(messages, provider.get("max_prompt_chars"))
-    try:
-        r = requests.post(f"{provider['base_url'].rstrip('/')}/chat/completions",
-                          headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
-                          json={"model": provider["model"], "messages": messages, "temperature": temperature, "max_tokens": max_tokens},
-                          timeout=(15, 300))
-    except requests.RequestException as e:
-        raise RuntimeError(f"{provider['name']} request failed: {type(e).__name__}") from e
+    body = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens}
+    if takes_temperature(provider["model"]):
+        body["temperature"] = temperature
+    if provider.get("reasoning_effort"):
+        body["reasoning_effort"] = provider["reasoning_effort"]
+    for wait in (*PROVIDER_RETRY_WAITS, None):
+        try:
+            r = requests.post(f"{provider['base_url'].rstrip('/')}/chat/completions",
+                              headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
+                              json=body, timeout=(15, 300))
+        except requests.RequestException as e:
+            raise RuntimeError(f"{provider['name']} request failed: {type(e).__name__}") from e
+        if r.status_code not in (500, 502, 503, 504) or wait is None:
+            break
+        time.sleep(wait)  # "high demand" on free tiers usually clears within seconds
+    if r.status_code in (500, 502, 503, 504):
+        raise RuntimeError(f"{provider['name']} is overloaded right now (HTTP {r.status_code}). Try again in a minute.")
     if r.status_code == 429:
         raise OpenRouterRateLimitError(f"{provider['name']} rate-limited the request.")
     if r.status_code == 413:
@@ -414,8 +446,9 @@ def openrouter_chat(model, messages, temperature=0.08, max_tokens=6144, prefer_i
         try:
             if provider is None:
                 if not OPENROUTER_API_KEY:
-                    failures.append("OpenRouter: OPENROUTER_API_KEY is not configured.")
-                    continue
+                    if not EXTRA_PROVIDERS:
+                        failures.append("OpenRouter: OPENROUTER_API_KEY is not configured.")
+                    continue  # another provider is set up: OpenRouter is simply not used
                 out = _openrouter_only(model, messages, temperature, max_tokens)
             else:
                 out = provider_chat(provider, messages, temperature, max_tokens)
@@ -1749,9 +1782,9 @@ Do not assign a score or rating."""
     try:
         answer=openrouter_chat(model,[{"role":"system","content":ESG_SYSTEM},{"role":"user","content":prompt}],temperature=0.1,max_tokens=8192)
     except OpenRouterRateLimitError as e: raise HTTPException(429,str(e)) from e
-    except RuntimeError as e: raise HTTPException(502,f"OpenRouter generation failed: {e}") from e
+    except RuntimeError as e: raise HTTPException(502,f"AI generation failed: {e}") from e
     answer=normalize_citations(answer,len(sources)); served_by=last_provider()
-    return {"symbol":symbol,"analysis":answer,"model":model,"served_by":served_by,"uploads_in_scope":uploads_in_scope(symbol),"provider":"OpenRouter","generated_at":datetime.now(timezone.utc).isoformat(),
+    return {"symbol":symbol,"analysis":answer,"model":model,"served_by":served_by,"uploads_in_scope":uploads_in_scope(symbol),"provider":(served_by or "OpenRouter").split(" · ")[0],"generated_at":datetime.now(timezone.utc).isoformat(),
             "sources":[{**source_info(s,i+1),"pillar":s["pillar"]} for i,s in enumerate(sources)],
             "documents":filings["documents"],
             "disclaimer":"Based only on the listed SEC filings and uploads. Filings cover governance and material risks well but rarely include emissions data; upload a sustainability report for that. No ESG score is produced."}
@@ -1785,7 +1818,8 @@ def models():
         "fallback_models": list(OPENROUTER_FALLBACK_MODELS),
         "extra_providers": [{"name": p["name"], "model": p["model"]} for p in EXTRA_PROVIDERS],
         "source": "openrouter",
-        "message": None if OPENROUTER_API_KEY else "OPENROUTER_API_KEY is not configured. Add it to backend/.env.",
+        "primary": "OpenRouter" if OPENROUTER_API_KEY else (EXTRA_PROVIDERS[0]["name"] if EXTRA_PROVIDERS else None),
+        "message": None if OPENROUTER_API_KEY or EXTRA_PROVIDERS else "No AI key is configured. Add OPENROUTER_API_KEY, GROQ_API_KEY or GEMINI_API_KEY to backend/.env.",
     }
 
 
@@ -1987,7 +2021,7 @@ Instructions:
 
             raise HTTPException(
                 status_code=502,
-                detail=f"OpenRouter generation failed: {e}"
+                detail=f"AI generation failed: {e}"
             ) from e
 
     if not candidates:
@@ -2006,7 +2040,7 @@ Instructions:
         "uploads_in_scope": uploads_in_scope(req.symbol),
         "model": model,
         "served_by": best.get("served_by") or "",
-        "provider": "OpenRouter",
+        "provider": (best.get("served_by") or "OpenRouter").split(" · ")[0],
         "accuracy_score": best["score"],
         "verification_reason": best["reason"],
         "retrieved_sources": sources,
@@ -2153,6 +2187,9 @@ def overview():
     else: markets=_OVERVIEW_CACHE["data"]
     providers=[{"name":"OpenRouter","model":OPENROUTER_MODEL,"configured":bool(OPENROUTER_API_KEY),"role":"main"}]
     providers+=[{"name":p["name"],"model":p["model"],"configured":bool(p["key"]),"role":"backup"} for p in EXTRA_PROVIDERS_ALL]
+    if not OPENROUTER_API_KEY and EXTRA_PROVIDERS:  # no OpenRouter key: the first configured provider answers
+        for p in providers:
+            p["role"]="main" if p["name"]==EXTRA_PROVIDERS[0]["name"] else ("unused" if p["name"]=="OpenRouter" else "backup")
     uploads=[d for d in DOC_META.values() if d.get("source")=="Upload"]
     return {"markets":markets,
             "status":{"providers":providers,"sec_contact_set":bool(SEC_CONTACT_EMAIL or os.getenv("SEC_USER_AGENT","").strip()),

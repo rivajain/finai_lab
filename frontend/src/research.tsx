@@ -368,7 +368,7 @@ function EsgTab(p: Props & { filings: ReturnType<typeof useCached<any>> }) {
         {d && <button className="secondary" onClick={() => downloadEsgPdf(p.symbol, d)} disabled={pdfBusy}>{pdfBusy ? "Preparing PDF…" : "Download PDF"}</button>}
         <button className="secondary" onClick={esg.reload} disabled={!ready || esg.loading || !p.model}>{esg.loading ? "Analysing…" : d ? "Regenerate" : "Analyse"}</button>
       </div>}>
-      {!p.model ? <div className="mc-sub">The AI model is not configured, so the assessment cannot run. Check the backend OpenRouter settings.</div>
+      {!p.model ? <div className="mc-sub">The AI model is not configured, so the assessment cannot run. Check the AI keys in backend/.env.</div>
         : esg.loading ? <Loading text="Reading the filings and writing the assessment (up to a minute)…" />
         : esg.error ? <div className="error-box">{esg.error}</div>
         : d ? <><UploadUsage sources={d.sources} inScope={d.uploads_in_scope} /><EsgReport analysis={d.analysis} sources={d.sources} /></>
