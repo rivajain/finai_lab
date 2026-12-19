@@ -38,11 +38,12 @@ Copy-Item backend\.env.example backend\.env
 
 | Setting | Needed? | What it is |
 |---|---|---|
-| `OPENROUTER_API_KEY` | **Required** for every AI feature | Free key from https://openrouter.ai/keys |
+| `OPENROUTER_API_KEY` | One AI key is **required** for the AI features: this, or `GROQ_API_KEY` or `GEMINI_API_KEY` | Free key from https://openrouter.ai/keys |
 | `GROQ_API_KEY` | Recommended | Free key from https://console.groq.com/keys. Checks answers and takes over when OpenRouter's free daily limit (50 requests) runs out |
+| `GEMINI_API_KEY` | Optional | Key from https://aistudio.google.com/apikey. Works on its own instead of OpenRouter, or as a backup |
 | `SEC_CONTACT_EMAIL` | Recommended | Your email. SEC EDGAR asks automated clients to identify themselves; it is sent only to the SEC |
 
-Without an AI key, the data pages (prices, filings, financials, dividends, insiders, Monte Carlo, bonds) still work; anything written by AI (analyst answers, memos, ESG and management assessments) needs `OPENROUTER_API_KEY`. `backend/.env` is git-ignored. Never commit it, and never put a key in a `VITE_` variable or anywhere in the frontend.
+Without an AI key, the data pages (prices, filings, financials, dividends, insiders, Monte Carlo, bonds) still work; anything written by AI (analyst answers, memos, ESG and management assessments) needs at least one AI key. With two keys from different providers, each answer is checked by a different provider's model. `backend/.env` is git-ignored. Never commit it, and never put a key in a `VITE_` variable or anywhere in the frontend.
 
 The default primary model is [`google/gemma-4-31b-it:free`](https://openrouter.ai/google/gemma-4-31b-it:free). OpenRouter tries the configured fallback models first, followed by built-in free-model alternatives, then makes up to two automatic retries for rate-limit responses. Keep the `:free` suffix on custom models to prevent routing requests to paid models. See *AI providers and rate limits* below for the other options.
 
@@ -89,6 +90,7 @@ Next time, skip the installs: activate the virtual environment and run `uvicorn`
 - **"Failed to fetch" (Chrome) or "Load failed" (Safari), or no data anywhere:** the backend isn't running, or isn't on port 8000. Check http://localhost:8000/health.
 - **Changed `backend/.env` but nothing changed:** restart the backend. `--reload` reloads code changes, not `.env`.
 - **AI answers say the model is rate-limited:** the free OpenRouter quota is used up for the day. Add `GROQ_API_KEY` (see above).
+- **AI answers say a provider is overloaded (HTTP 503):** its free tier is busy. The app already retried twice; try again in a minute, or add a second key.
 - **The frontend runs on a port other than 5173:** set `FRONTEND_ORIGIN=http://localhost:<port>` in `backend/.env` and restart the backend, or the browser will block its requests.
 - **"SEC EDGAR did not respond":** the SEC site was briefly unavailable. Press *Try again*.
 
@@ -271,6 +273,8 @@ GROQ_API_KEY=your-groq-key
 ```
 
 `GEMINI_API_KEY` / `GEMINI_MODEL` and `CEREBRAS_API_KEY` / `CEREBRAS_MODEL` work the same way. Restart the backend after editing `.env`.
+
+No OpenRouter key is needed: with only `GEMINI_API_KEY` (or `GROQ_API_KEY`), that provider writes the answers and the setup panel shows it as the main AI. Gemini models from 3.5 onward are sent no temperature (Google has deprecated it) and think at `GEMINI_REASONING_EFFORT=low` by default, because Gemini's thinking counts against the answer's token limit. A provider that replies 500–504 ("high demand") is retried twice, after 3 and 8 seconds.
 
 When a second provider is configured:
 - the **evidence check** runs on it, so a different provider and model grade each answer and OpenRouter's daily quota is kept for answers;

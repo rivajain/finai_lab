@@ -63,7 +63,7 @@ export async function sendChat(opts: { message: string; symbol?: string; model?:
   const shouldNotify = () => { const ui = getUi(); return !ui.copilotOpen && ui.page !== "Equity"; };
   try {
     const model = await modelToUse(opts.model);
-    if (!model) throw new Error("The AI model is not configured. Check the backend OpenRouter settings.");
+    if (!model) throw new Error("The AI model is not configured. Check the AI keys in backend/.env.");
     const r = await fetch(API + "/api/agent/chat", {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
       body: JSON.stringify({ agent: "equity", message, history, candidates: 1, top_k: 6, model, symbol,
