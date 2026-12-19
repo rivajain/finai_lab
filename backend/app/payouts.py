@@ -63,6 +63,7 @@ def trailing_yield(chart: Dict[str, Any], today: date) -> Optional[float]:
 
 
 def _cagr(a: Optional[float], b: Optional[float], years: int) -> Optional[float]:
+    """Compound annual growth rate from a to b over `years`; None unless both are positive."""
     return (b / a) ** (1 / years) - 1 if a and b and a > 0 and b > 0 and years > 0 else None
 
 
@@ -70,6 +71,19 @@ def dividend_profile(events: List[Tuple[date, float]], price: Optional[float], t
                      dividends_paid: List[Optional[float]], net_income: List[Optional[float]], fcf: List[Optional[float]],
                      buybacks: List[Optional[float]], fiscal_labels: List[str], market_cap: Optional[float],
                      market_yield: Optional[float], sector_yield: Optional[float]) -> Dict[str, Any]:
+    """Dividend quality for the Dividends tab, from payment events and 10-K cash flows.
+
+    * Yield = dividends paid in the last 12 months / price; forward yield = latest payment x
+      payments a year / price.
+    * Growth: 1-, 5- and 10-year CAGR of calendar-year totals (the current, incomplete year is
+      excluded); the raise streak counts consecutive years with a higher total; a cut is a fall
+      of more than 5% in a calendar year.
+    * Payout ratio = dividends paid / net income; cash payout = dividends paid / free cash flow;
+      shareholder yield = (dividends + buybacks) / market cap.
+    * Five pass/fail checks (covered by earnings <= 75%, by free cash flow <= 80%, no cuts in 10
+      years, 5-year growth > 0, yield at or above the S&P 500) and a run-rate projection grown at
+      the 5-year rate.
+    """
     ttm_events = [(d, a) for d, a in events if (today - d).days <= 365]
     ttm = sum(a for _, a in ttm_events)
     pays = bool(ttm_events)

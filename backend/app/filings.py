@@ -147,6 +147,7 @@ class SecClient:
         self._last = 0.0
 
     def _get(self, url: str) -> requests.Response:
+        """GET with a minimum gap between requests (SEC's fair-access limit is 10 a second); raises on HTTP errors."""
         with self._lock:
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:

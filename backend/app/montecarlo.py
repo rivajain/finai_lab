@@ -368,6 +368,14 @@ def simulate_dcf(
     rng = np.random.default_rng(seed)
 
     def draw(size: int) -> Dict[str, np.ndarray]:
+        """Draw `size` correlated input scenarios and keep the usable ones.
+
+        Long-run growth and terminal growth share a standard normal with correlation rho; each
+        forecast year adds its own noise, clipped to [GROWTH_FLOOR, GROWTH_CAP]. Beta, market return
+        and cost of debt are drawn independently, and each draw's WACC is rebuilt from CAPM. Draws
+        whose WACC - terminal growth spread is below min_wacc_spread are dropped (the Gordon terminal
+        value would explode).
+        """
         z = rng.standard_normal((size, 2))
         z_growth = z[:, 0]
         z_terminal = rho * z[:, 0] + math.sqrt(1 - rho**2) * z[:, 1]

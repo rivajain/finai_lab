@@ -87,6 +87,7 @@ UNIQUE_TITLE = re.compile(r"chief|\bceo\b|\bcfo\b|\bcoo\b|principal|general coun
 
 
 def role_of(rel: Optional[ET.Element]) -> Dict[str, Any]:
+    """An insider's role from a Form 3/4/5 reporting-owner relationship: officer title, Director, 10% owner or other."""
     officer, director = _flag(rel, "isOfficer"), _flag(rel, "isDirector")
     title = _text(rel, "officerTitle")
     if officer and title:

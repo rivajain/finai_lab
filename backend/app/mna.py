@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 
 def _num(v) -> Optional[float]:
+    """Finite float or None, so missing or non-numeric provider values never reach the arithmetic."""
     try:
         x = float(v)
     except (TypeError, ValueError):
@@ -17,6 +18,7 @@ def _num(v) -> Optional[float]:
 
 
 def company_snapshot(market: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields the deal model needs, from get_market_data's output; shares fall back to market cap / price."""
     f = market.get("fundamentals") or {}
     q = market.get("quote") or {}
     price = _num(q.get("price"))
@@ -34,6 +36,16 @@ def company_snapshot(market: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _pro_forma(a, t, premium, stock_pct, synergies, kd, tax):
+    """First-year pro forma figures for one set of deal terms.
+
+        offer price      = target price x (1 + premium)
+        equity value     = offer price x target shares
+        new shares       = stock-funded part / acquirer price
+        after-tax cost   = cash-funded part x cost of debt x (1 - tax)
+        pro forma EPS    = (acquirer NI + target NI + synergies x (1 - tax) - after-tax cost)
+                           / (acquirer shares + new shares)
+        accretion        = pro forma EPS / acquirer standalone EPS - 1
+    """
     offer = t["price"] * (1 + premium)
     equity_value = offer * t["shares"]
     stock = equity_value * stock_pct
@@ -60,6 +72,15 @@ def breakeven_synergies(a, t, premium, stock_pct, kd, tax) -> float:
 
 def deal_analysis(a: Dict[str, Any], t: Dict[str, Any], *, premium: float, stock_pct: float, synergies: float,
                   cost_of_debt: float, tax_rate: Optional[float] = None) -> Dict[str, Any]:
+    """Full deal analysis for the M&A page.
+
+    Returns the purchase price and enterprise value, EPS accretion/dilution (_pro_forma), the
+    breakeven synergies, pro forma leverage (net debt / free cash flow), a premium x stock-mix
+    sensitivity grid, accretion as synergies rise, and warnings (loss-making companies, different
+    currencies, very large deals). The tax rate defaults to the acquirer's effective rate (21% if
+    unknown). Fees, integration costs and purchase-price amortisation are excluded.
+    Self-check: at the breakeven synergies, accretion must be zero.
+    """
     missing = [f"{c['symbol']} {k}" for c in (a, t) for k in ("price", "shares", "net_income") if c.get(k) is None]
     if missing:
         raise ValueError("Missing data needed for the deal model: " + ", ".join(missing))

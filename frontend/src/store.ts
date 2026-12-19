@@ -1,5 +1,6 @@
-// Tiny app-wide store: notifications for finished tasks, and the ticker last worked on,
-// so the copilot follows whatever company the user is looking at. No library needed.
+// Tiny app-wide store, no library needed: notifications for finished tasks; the company each page is
+// showing (for the sidebar card) and the ticker last worked on, so the copilot follows the user;
+// each page's on-screen results, sent with copilot questions; and UI state such as open requests.
 import { useSyncExternalStore } from "react";
 
 export type NoteKind = "success" | "error" | "info";

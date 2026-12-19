@@ -73,6 +73,7 @@ _TRANSLIT = {"\u2011": "-", "\u2010": "-", "\u2212": "-", "\u2009": " ", "\u202f
 
 
 def clean(text: Any) -> str:
+    """Text safe for the PDF fonts: typographic characters transliterated when no Unicode font is available, emoji dropped."""
     s = "" if text is None else str(text)
     for k, v in _TRANSLIT.items():
         if k in s and (not UNICODE or k in "\u2011\u2010\u200b\u2713\u2714\u2717\u2605\u2009\u202f"):
@@ -86,6 +87,7 @@ def clean(text: Any) -> str:
 # ---------------------------------------------------------------- styles
 
 def make_styles() -> Dict[str, ParagraphStyle]:
+    """Paragraph styles for every report (title band, headings, body, tables, citations, small print)."""
     base = getSampleStyleSheet()
     def st(name, **kw):
         kw.setdefault("fontName", FONT)
@@ -121,6 +123,7 @@ def make_styles() -> Dict[str, ParagraphStyle]:
 # ---------------------------------------------------------------- number formats
 
 def money(v: Any, currency: str = "USD", decimals: int = 2) -> str:
+    """Currency amount for the PDF, shortened with M/B/T (e.g. $478.83B); '—' when missing."""
     try:
         x = float(v)
     except (TypeError, ValueError):
@@ -134,6 +137,7 @@ def money(v: Any, currency: str = "USD", decimals: int = 2) -> str:
 
 
 def pct(v: Any, d: int = 1) -> str:
+    """Fraction as a percentage (0.33 -> '33.0%'); '—' when missing."""
     try:
         return f"{float(v) * 100:.{d}f}%"
     except (TypeError, ValueError):
@@ -141,6 +145,7 @@ def pct(v: Any, d: int = 1) -> str:
 
 
 def num(v: Any, d: int = 2, suffix: str = "") -> str:
+    """Number with thousands separators and an optional suffix (e.g. '36.4x'); '—' when missing."""
     try:
         return f"{float(v):,.{d}f}{suffix}"
     except (TypeError, ValueError):
@@ -177,6 +182,7 @@ class Sources:
 
 
 def _cite_markup(match: re.Match, to_global: Optional[Callable[[int], Optional[int]]]) -> str:
+    """A [SOURCE n] citation as a superscript link to its entry in the Sources appendix ([DEAL MODEL] stays as a label)."""
     if "model" in match.group(0).lower():
         return '<super><font size="6" color="#6b7280">[deal model]</font></super>'
     nums = [int(n) for n in re.findall(r"\d+", match.group(0))]
@@ -217,6 +223,7 @@ def inline(md: str, to_global=None) -> str:
 
 
 def _table(rows: List[List[str]], styles, to_global=None, col_widths=None) -> Table:
+    """A Markdown table from the AI's answer as a styled PDF table, with citations linked."""
     ncol = max(len(r) for r in rows)
     rows = [r + [""] * (ncol - len(r)) for r in rows]
     numeric = [all(re.fullmatch(r"[\s$€£¥()+\-−~≈%.,0-9xXBMTKk/]*", c or "") for c in (r[j] for r in rows[1:])) and any(c for c in (r[j] for r in rows[1:])) for j in range(ncol)]
@@ -301,6 +308,7 @@ def markdown(md: str, styles, to_global=None, heading_shift: int = 1) -> List[An
 # ---------------------------------------------------------------- building blocks
 
 def band(title: str, subtitle_rows: List[Tuple[str, str]], styles) -> Table:
+    """The dark title band at the top of each report: title on the left, report type, date and model on the right."""
     left = [Paragraph("FINAI RESEARCH LAB", ParagraphStyle("k", parent=styles["band"], fontName=FONT_BOLD, fontSize=7.5, textColor=colors.HexColor("#fb7185"))),
             Spacer(1, 3), Paragraph(escape(clean(title)), styles["title"])]
     right = [Paragraph(f'<font color="#9ca3af">{escape(k)}</font>&nbsp;&nbsp;{escape(clean(v))}', styles["band_b"]) for k, v in subtitle_rows]
@@ -313,6 +321,7 @@ def band(title: str, subtitle_rows: List[Tuple[str, str]], styles) -> Table:
 
 
 def tiles(items: List[Tuple[str, str, str]], styles, per_row: int = 4) -> Table:
+    """Headline figures as a grid of tiles (label, value, note), four to a row by default."""
     cells = [[Paragraph(escape(l.upper()), styles["tile_l"]), Paragraph(escape(clean(v)), styles["tile_v"]), Paragraph(escape(clean(s)), styles["tile_s"])] for l, v, s in items]
     rows = [cells[i:i + per_row] for i in range(0, len(cells), per_row)]
     rows[-1] += [""] * (per_row - len(rows[-1]))
@@ -324,6 +333,7 @@ def tiles(items: List[Tuple[str, str, str]], styles, per_row: int = 4) -> Table:
 
 
 def kv_table(rows: List[Tuple[str, str]], styles, width: float, bold_rows=()) -> Table:
+    """Two-column label/value table, optionally with bold rows (e.g. totals)."""
     data = [[Paragraph(escape(clean(k)), styles["cell_b" if i in bold_rows else "cell"]), Paragraph(escape(clean(v)), styles["cell_rb" if i in bold_rows else "cell_r"])] for i, (k, v) in enumerate(rows)]
     t = Table(data, colWidths=[width * 0.64, width * 0.36])
     style = [("LINEBELOW", (0, 0), (-1, -1), 0.4, RULE), ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
@@ -334,6 +344,7 @@ def kv_table(rows: List[Tuple[str, str]], styles, width: float, bold_rows=()) ->
 
 
 def side_by_side(left, right, gap: float = 10) -> Table:
+    """Two flowables next to each other (e.g. a chart and a table)."""
     w = (WIDTH - gap) / 2
     t = Table([[left, right]], colWidths=[w + gap / 2, w + gap / 2])
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, -1), gap / 2),
@@ -349,6 +360,7 @@ def _axis_style(axis):
 
 
 def price_chart(history: List[Dict[str, Any]], width: float, title: str) -> Optional[Drawing]:
+    """Line chart of closing prices for the report; None if there is no usable history."""
     pts = [(float(h["timestamp"]), float(h["close"])) for h in history or [] if h.get("close") is not None]
     if len(pts) < 5:
         return None
@@ -375,6 +387,7 @@ def price_chart(history: List[Dict[str, Any]], width: float, title: str) -> Opti
 
 
 def bar_chart(rows: List[Dict[str, Any]], width: float, title: str, currency: str) -> Optional[Drawing]:
+    """Revenue and net income by fiscal year as grouped bars; None if there is no data."""
     rows = [r for r in rows or [] if r.get("revenue") is not None][-6:]
     if len(rows) < 2:
         return None
@@ -401,10 +414,12 @@ def bar_chart(rows: List[Dict[str, Any]], width: float, title: str, currency: st
 
 
 def section(title: str, styles) -> List[Any]:
+    """A section heading with a rule beneath it."""
     return [CondPageBreak(60 * mm), Paragraph(escape(title), styles["h1"]), HRFlowable(width="100%", thickness=0.6, color=RULE, spaceAfter=6)]
 
 
 def sources_appendix(src: Sources, styles) -> List[Any]:
+    """The numbered Sources appendix: every cited passage with its document, filing date, location and a link to the passage."""
     out = section("Sources", styles)
     if not src.items:
         return out + [Paragraph("No document passages were cited.", styles["small"])]
@@ -447,6 +462,7 @@ class _Doc(BaseDocTemplate):
 # ---------------------------------------------------------------- reports
 
 def _qa_block(i: int, question: str, answer: str, local_sources, verification, src: Sources, styles) -> List[Any]:
+    """One question and the AI's answer, with citations renumbered to the report-wide Sources list and the evidence-check score."""
     to_global = src.mapper(local_sources or [])
     q = Table([[Paragraph(f'<font color="#be123c">Q{i}</font>&nbsp;&nbsp;{escape(clean(question))}', styles["q"])]], colWidths=[WIDTH])
     q.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), ACCENT_SOFT), ("LINEBEFORE", (0, 0), (0, -1), 2.5, ACCENT),
@@ -461,6 +477,10 @@ def _qa_block(i: int, question: str, answer: str, local_sources, verification, s
 
 def equity_report(*, symbol: str, model: str, market: Dict[str, Any], valuation: Dict[str, Any], forecast: Dict[str, Any],
                   conversation: List[Dict[str, Any]], esg: Dict[str, Any], monte_carlo_flowables: List[Any], buf) -> None:
+    """The equity research PDF: headline figures, valuation (DCF walk and WACC build-up), scenario
+    forecast, the AI analyst's questions and answers, optional Monte Carlo and ESG sections,
+    and the Sources appendix. Written to buf.
+    """
     styles = make_styles()
     f = market.get("fundamentals") or {}
     q = market.get("quote") or {}
@@ -554,6 +574,7 @@ def equity_report(*, symbol: str, model: str, market: Dict[str, Any], valuation:
 
 
 def _esg_body(esg: Dict[str, Any], src: Sources, styles) -> List[Any]:
+    """The ESG assessment (Markdown) with its citations linked to the Sources appendix."""
     local = sorted(esg.get("sources") or [], key=lambda s: s.get("number") or 0)
     out = []
     docs = esg.get("documents") or []
@@ -566,6 +587,7 @@ def _esg_body(esg: Dict[str, Any], src: Sources, styles) -> List[Any]:
 
 
 def esg_report(*, symbol: str, name: str, esg: Dict[str, Any], buf) -> None:
+    """The ESG PDF: the cited Environmental / Social / Governance assessment and its Sources appendix. Written to buf."""
     styles = make_styles()
     src = Sources()
     when = esg.get("generated_at") or datetime.now(timezone.utc).isoformat()
@@ -577,6 +599,10 @@ def esg_report(*, symbol: str, name: str, esg: Dict[str, Any], buf) -> None:
 
 
 def mna_report(*, analysis: Dict[str, Any], memo: Dict[str, Any], buf) -> None:
+    """The M&A due-diligence PDF: deal terms and EPS impact, warnings, the sensitivity grid, five
+    years of financial diligence for both companies, the AI memo and the Sources appendix.
+    The deal is hypothetical. Written to buf.
+    """
     styles = make_styles()
     src = Sources()
     a, t = analysis["acquirer"], analysis["target"]
