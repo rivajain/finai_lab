@@ -1,3 +1,20 @@
+"""FinAI Research Lab API (FastAPI).
+
+Sections, in file order:
+  * Configuration: .env settings, AI providers and the SEC User-Agent. Keys stay server-side.
+  * AI: provider failover (OpenRouter free models, then Groq/Gemini/Cerebras), the analyst
+    SYSTEM message, BM25 document retrieval, answer generation and the second-model check.
+  * Market data: Yahoo Finance prices and SEC EDGAR XBRL facts (cached, with retries),
+    trailing-twelve-month figures, beta and the company snapshot used by every tool.
+  * Models: CAPM/WACC/DCF valuation, scenario forecast, bond pricing, and wrappers around
+    montecarlo.py and quant.py for the simulations.
+  * SEC filings and statements: automatic 10-K/10-Q/8-K/proxy download, five-year statements,
+    financial-health checks and the income-flow chart.
+  * Endpoints: chat, documents library, overview, ESG, insiders, dividends, management, M&A,
+    bonds and PDF reports.
+
+Numbers are computed in Python; the language models only explain evidence they are given.
+"""
 import io, json, os, uuid
 import math, re
 from urllib.parse import quote
@@ -207,6 +224,7 @@ class ReportRequest(BaseModel):
 
 
 def parse_float(v):
+    """Float from a provider value; None (never an exception) when it is missing or not a number."""
     try:
         if v is None or v == "": return None
         return float(v)
@@ -214,6 +232,11 @@ def parse_float(v):
 
 
 def chunk_text(text: str, chunk_size=1200, overlap=180):
+    """Split a document into overlapping passages for retrieval.
+
+    Whitespace is collapsed, then the text is cut into 1,200-character windows that overlap by
+    180 characters, so a sentence cut at one boundary still appears whole in the next passage.
+    """
     text = " ".join(text.split())
     out=[]; start=0
     while text and start < len(text):
@@ -534,6 +557,12 @@ _CITE_FILLER = re.compile(r"^[\s,;&/]*(?:and)?[\s,;&/]*$", re.I)
 
 
 def normalize_citations(text, n_sources=None):
+    """Rewrite the model's citation variants into the exact tags the frontend links.
+
+    "Source 1", "[S1-S3]" or "(SOURCE 2, 4)" become [SOURCE 1][SOURCE 2]..., and "deal model"
+    becomes [DEAL MODEL]. Numbers above n_sources are dropped, so a citation never points to a
+    passage the model was not given. Brackets that contain other words are left as written.
+    """
     if not text:
         return text
     t = text.replace("\u202f", " ").replace("\u2009", " ").replace("\u00a0", " ")
@@ -568,6 +597,7 @@ def normalize_citations(text, n_sources=None):
 
 
 def tokenize(text):
+    """Lower-case alphanumeric tokens, used to build the BM25 index and to parse queries."""
     return re.findall(r"[a-z0-9]+", text.casefold())
 
 
@@ -657,6 +687,7 @@ def index_document(filename, pieces, **meta):
 
 
 def remove_documents(document_ids):
+    """Drop documents (all their passages and their metadata) from the in-memory search index."""
     ids=set(document_ids)
     DOCS[:]=[d for d in DOCS if d["document_id"] not in ids]
     for doc_id in ids: DOC_META.pop(doc_id,None)
@@ -715,6 +746,12 @@ def retrieve_documents(query, top_k=6, symbol=None):
 
 
 def context_block(sources):
+    """Format retrieved passages for the prompt as numbered blocks.
+
+    Each passage is headed [SOURCE n | title | filed date | location]; n is the number the model
+    cites. The closing [END OF EVIDENCE] marker lets fit_messages trim passages to fit a model's
+    context without cutting the instructions that follow.
+    """
     if not sources: return "NO UPLOADED SOURCE DOCUMENTS."
     def label(s):
         info=source_info(s)
@@ -724,6 +761,11 @@ def context_block(sources):
 
 
 def generate(model, user):
+    """Write the analyst's answer: the SYSTEM message plus the user prompt.
+
+    Temperature 0.08 keeps the model close to the supplied figures; openrouter_chat handles
+    failover to other free models and providers.
+    """
     return openrouter_chat(
         model=model,
         messages=[
@@ -747,7 +789,14 @@ def checker_model(answer_model):
 
 
 def judge(model, question, answer, sources, market):
+    """Second-model evidence check of an answer, scored 0-100.
 
+    A different model from the writer's (checker_model) rates factual support, numerical
+    consistency, attribution, uncertainty, invented data and the reading of the market and SEC
+    data, against the supplied evidence only. Returns (score, reason). The score is None when the
+    check could not run (rate limit, unreadable reply), so the interface shows "Not verified"
+    instead of a misleading 0. The score is a model's judgement, not a measure of accuracy.
+    """
     prompt = f"""
 Evaluate the answer from 0-100 for:
 
@@ -847,6 +896,11 @@ Return exactly one JSON object, with your own integer score from 0 to 100:
 
 
 def yahoo_chart(symbol, range_="1y", interval="1d"):
+    """Prices and quote metadata from Yahoo Finance's public chart endpoint.
+
+    The endpoint is unofficial and quotes may be delayed. query1 is tried, then query2; if
+    neither answers, HTTP 502 is raised with both errors so the user sees why.
+    """
     headers={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/154 Safari/537.36"}
     errors=[]
     for host in ("query1.finance.yahoo.com","query2.finance.yahoo.com"):
@@ -913,6 +967,12 @@ class SecUnavailable(HTTPException):
 
 
 def _fetch_companyfacts(cik):
+    """Download a company's XBRL "company facts" from SEC EDGAR.
+
+    404 means the company files no XBRL data and returns {}. Rate limits (403/429), server
+    errors and network failures are retried three times with a growing pause (1 s, 2 s, 3 s), as
+    the SEC asks, then raised as SecUnavailable (HTTP 503): an outage is never shown as missing data.
+    """
     last = "no response"
     for attempt in range(3):
         try:
@@ -957,6 +1017,11 @@ def sec_companyfacts(symbol):
 
 
 def sec_values(facts, tags, unit_hint=None, annual_only=False):
+    """Every reported value for the XBRL tags (us-gaap and dei taxonomies), newest period first.
+
+    Ties on period end are broken by filing date, so a restated figure wins. unit_hint filters
+    the unit (e.g. "USD", "shares"); annual_only keeps full-year 10-K figures.
+    """
     company_facts = facts.get("facts", {})
     vals = []
     for tag in tags:
@@ -975,6 +1040,7 @@ def sec_values(facts, tags, unit_hint=None, annual_only=False):
 
 
 def latest_sec(facts,tags,unit_hint=None):
+    """Most recent reported value for the tags, whatever its period (e.g. shares outstanding, total assets)."""
     vals=sec_values(facts,tags,unit_hint)
     if not vals: return None
     return parse_float(vals[0].get("val"))
@@ -1011,6 +1077,12 @@ def total_debt_sec(facts):
 
 
 def ttm_sec(facts, tags, unit_hint=None):
+    """Trailing-twelve-month value of a flow item (revenue, net income, cash flow).
+
+    Tags are tried in order. For each tag, the four latest quarterly values (70-110 day periods,
+    latest filing per quarter) are summed if they span about a year; otherwise the latest
+    full-year 10-K value is used. Returns None when no tag has data.
+    """
     for tag in tags:
         values=sec_values(facts,[tag],unit_hint)
         quarterly={}
@@ -1052,6 +1124,7 @@ def ttm_sec(facts, tags, unit_hint=None):
 
 
 def annual_series(facts,tags,years=6):
+    """Last `years` fiscal-year (10-K) values for the tags as [{year, value}], by the calendar year the fiscal year ends."""
     vals=sec_values(facts,tags,annual_only=True); by={}
     for x in vals:
         end=x.get("end"); fy=x.get("fy")
@@ -1085,6 +1158,15 @@ def previous_close(symbol, meta, closes, interval):
 
 
 def get_market_data(symbol, chart_period="1y"):
+    """Company snapshot used by the Equity page and every model.
+
+    * Quote: latest price and the day's change (vs the previous close) from Yahoo Finance.
+    * Price history for the chosen chart period (CHART_PERIODS).
+    * Fundamentals from SEC XBRL: TTM revenue, net income, operating income, EPS and free cash
+      flow (operating cash flow - capital expenditure); latest debt, cash, equity and shares.
+    * Market cap = price x shares; P/E, margins, ROA, ROE; beta from beta_from_history.
+    If the SEC is down, the SEC fields are unavailable but prices and charts still load.
+    """
     symbol=symbol.upper().strip(); retrieved=datetime.now(timezone.utc).isoformat()
     chart_range, chart_interval = CHART_PERIODS[chart_period]
     yahoo=yahoo_chart(symbol,chart_range,chart_interval); meta=yahoo.get("meta",{}); quote=(yahoo.get("indicators",{}).get("quote") or [{}])[0]
@@ -1122,6 +1204,12 @@ def get_market_data(symbol, chart_period="1y"):
 
 
 def beta_from_history(symbol):
+    """Market beta from one year of daily returns against the S&P 500 (^GSPC).
+
+    Closes are matched by date; beta = cov(r_stock, r_market) / var(r_market), with the OLS
+    standard error of the slope (used by the Monte Carlo DCF). Needs at least 30 matched returns.
+    Returns value None with a reason instead of raising, so a page can still load.
+    """
     try:
         def daily_closes(chart):
             timestamps=chart.get("timestamp") or []
@@ -1177,6 +1265,15 @@ def valuation_inputs(symbol, req):
 
 
 def valuation(symbol, req, inputs=None):
+    """Deterministic DCF for the Valuation Workstation (equations B.1-B.3 in the report).
+
+    Free cash flow grows at the scenario growth rate for forecast_years and is discounted at WACC:
+        EV = sum FCF_t / (1 + WACC)^t + TV / (1 + WACC)^n,   TV = FCF_n (1 + g) / (WACC - g)
+        value per share = (EV + cash - debt) / shares
+    Also returns an exit-P/E value (EPS compounded at the growth rate x exit P/E), a sensitivity
+    grid (WACC +/- 2 pp by terminal growth +/- 1 pp) and an independent recomputation of EV.
+    Inputs (CAPM cost of equity, WACC, base FCF) come from valuation_inputs.
+    """
     inp=inputs or valuation_inputs(symbol, req)
     m=inp["market"]; f=m["fundamentals"]; price=inp["price"]; beta=inp["beta"]; rf=inp["rf"]; market_return=inp["market_return"]; ke=inp["ke"]; tax=inp["tax"]; debt=inp["debt"]; equity=inp["equity"]; kd=inp["kd"]; wacc=inp["wacc"]; fcf0=inp["fcf0"]; shares=inp["shares"]; growth=inp["growth"]; tg=inp["tg"]
     fcfs=[fcf0*(1+growth)**i for i in range(1,req.forecast_years+1)]; pv=[v/(1+wacc)**i for i,v in enumerate(fcfs,1)]; terminal=fcfs[-1]*(1+tg)/(wacc-tg); pv_tv=terminal/(1+wacc)**req.forecast_years; ev=sum(pv)+pv_tv; cash=f.get("Cash") or 0; equity_value=ev+cash-debt; dcf_share=equity_value/shares
@@ -1192,6 +1289,14 @@ def valuation(symbol, req, inputs=None):
 
 
 def forecast(symbol, req):
+    """Five-year Bear/Base/Bull scenario path from the SEC baseline.
+
+    Revenue compounds at the scenario growth rate (bear -2.5 pp, bull +2.5 pp); the net margin
+    moves by the annual margin change (0.5 pp a year worse/better for bear/bull, kept within
+    1%-60%); EPS compounds at the growth rate and implied price = EPS x exit P/E. This is an
+    assumption-driven scenario, not an econometric or AI forecast. The final revenue is checked
+    against the closed form revenue x (1 + g)^n.
+    """
     m=get_market_data(symbol); f=m["fundamentals"]; rev=f.get("RevenueTTM"); ni=f.get("NetIncomeTTM"); eps=f.get("EPS");
     if rev is None: raise HTTPException(422,"No verified revenue baseline found. Upload a filing for unsupported issuers.")
     margin=(ni/rev) if ni is not None and rev else .10; adj={"bear":-.025,"base":0,"bull":.025}.get(req.scenario.lower(),0); growth=max(-.2,min(.3,req.revenue_growth+adj)); dm=req.margin_change+(0.005 if req.scenario.lower()=="bull" else -0.005 if req.scenario.lower()=="bear" else 0); exit_pe=req.exit_pe or 20
@@ -1204,11 +1309,22 @@ def forecast(symbol, req):
 
 
 def bond_price_at(face, coupon, yield_rate, years, freq):
+    """Price of a fixed-coupon bond: coupons and principal discounted at yield/freq per period over years x freq periods."""
     n=int(round(years*freq)); c=face*coupon/freq; y=yield_rate/freq
     return sum(c/(1+y)**t for t in range(1,n+1))+face/(1+y)**n
 
 
 def bond_calculate(face=1000,coupon=.045,yield_rate=.0482,years=10,freq=2):
+    """Bond Analytics: price, duration, convexity and the price/yield curve.
+
+    * Price: present value of the coupons and the face value at the yield to maturity.
+    * Macaulay duration: present-value-weighted average time of the cash flows, in years.
+    * Modified duration = Macaulay / (1 + y), with y the yield per period.
+    * Convexity: second-order sensitivity of price to yield, annualised.
+    The curve spans +/- 300 bp and compares the exact price with the duration-only approximation
+    P(1 - D dy) and the duration + convexity approximation P(1 - D dy + 0.5 C dy^2).
+    Fixed coupons only: no embedded options.
+    """
     n=int(round(years*freq)); c=face*coupon/freq; y=yield_rate/freq; price=sum(c/(1+y)**t for t in range(1,n+1))+face/(1+y)**n; times=np.arange(1,n+1)/freq; cash=np.array([c]*n); cash[-1]+=face; pv=cash/(1+y)**np.arange(1,n+1); macaulay=float(np.sum(times*pv)/price); modified=macaulay/(1+y); convexity=float(np.sum(cash*np.arange(1,n+1)*(np.arange(1,n+1)+1)/(1+y)**(np.arange(1,n+1)+2))/(freq**2*price))
     # Price/yield curve from -3 to +3 percentage points around the yield, with the duration-only
     # (straight line) and duration+convexity approximations, so the chart shows what convexity adds.
@@ -1230,6 +1346,13 @@ MC_DISCLAIMER = (
 
 
 def price_monte_carlo(req: MonteCarloPriceRequest):
+    """Quant Factor Lab price simulation.
+
+    Log returns from Yahoo closes over the lookback (1 year daily or 5 years weekly) feed
+    simulate_prices() in montecarlo.py (bootstrap, GBM or Student-t shocks; historical,
+    risk-neutral or custom drift), starting from the latest price. The horizon is given in
+    trading days and simulated in weekly steps for the 5-year lookback.
+    """
     symbol=req.symbol.upper().strip(); retrieved=datetime.now(timezone.utc).isoformat()
     chart_range, interval, periods_per_year = MC_LOOKBACKS[req.lookback]
     chart=yahoo_chart(symbol, chart_range, interval); meta=chart.get("meta",{})
@@ -1247,6 +1370,13 @@ def price_monte_carlo(req: MonteCarloPriceRequest):
 
 
 def dcf_monte_carlo(req: MonteCarloDCFRequest):
+    """Monte Carlo DCF: thousands of DCFs with uncertain inputs.
+
+    The Valuation Workstation's inputs (valuation_inputs) are the centres of the distributions
+    sampled by simulate_dcf() in montecarlo.py; beta uncertainty defaults to the regression
+    standard error from beta_from_history. Includes an independent check that the vectorised
+    engine at the central inputs reproduces the deterministic DCF.
+    """
     if not 1 <= req.forecast_years <= 30: raise MonteCarloError("forecast_years must be between 1 and 30.")
     symbol=req.symbol.upper().strip()
     inp=valuation_inputs(symbol, req); base=valuation(symbol, req, inp)
@@ -1294,6 +1424,7 @@ def monte_carlo_rows(mc):
 
 
 def historical_quant(req: HistoricalRequest):
+    """Quant Factor Lab history: return, volatility, Sharpe ratio and drawdown from Yahoo closes (quant.historical_performance), with the 10-year Treasury yield as the risk-free rate."""
     symbol=req.symbol.upper().strip(); retrieved=datetime.now(timezone.utc).isoformat()
     chart_range, interval, periods_per_year = MC_LOOKBACKS[req.lookback]
     chart=yahoo_chart(symbol, chart_range, interval); meta=chart.get("meta",{})
@@ -1389,6 +1520,13 @@ def value_near(series, end, tolerance_days=7):
 
 
 def financial_statements(symbol, years=5):
+    """Fiscal-year income statement, balance sheet, cash flow and ratios from SEC XBRL 10-K figures.
+
+    Years are aligned on the revenue (or net income) fiscal year-ends; free cash flow is derived
+    as operating cash flow - capital expenditure. Also returns the financial-health checks and
+    the income-flow chart data. 404 when the company files no XBRL data; 503 (SecUnavailable)
+    when the SEC is down.
+    """
     symbol=symbol.upper().strip(); facts=sec_companyfacts(symbol)
     if not facts.get("facts"): raise HTTPException(404,"No SEC XBRL financial statements found for this ticker. Upload its annual report instead.")
     anchor=annual_fact_series(facts,REVENUE_TAGS) or annual_fact_series(facts,["NetIncomeLoss"])
@@ -1574,6 +1712,12 @@ class EsgRequest(BaseModel):
 
 
 def esg_analysis(req: EsgRequest):
+    """ESG assessment written only from the company's filings.
+
+    Fetches the latest SEC filings, retrieves up to five passages per pillar (ESG_QUERIES:
+    Environmental, Social, Governance) plus any uploads, and asks the model (ESG_SYSTEM) for a
+    cited assessment. No ESG score or rating is produced.
+    """
     symbol=req.symbol.upper().strip(); model=check_ai_choice(req.model)
     try: filings=fetch_filings(symbol)
     except requests.RequestException as e: raise HTTPException(502,f"SEC EDGAR unavailable: {type(e).__name__}") from e
@@ -1621,7 +1765,7 @@ def calculation_input_error(_request, exc: ValueError):
 
 @app.get("/health")
 def health():
-
+    """Liveness check and configuration summary (data providers, AI model, whether keys are set; never the keys themselves)."""
     return {
         "status": "ok",
         "market_provider": "Yahoo Finance Chart + SEC EDGAR",
@@ -1634,6 +1778,7 @@ def health():
 
 @app.get("/api/models")
 def models():
+    """The AI model choices for the picker, and a message when no API key is configured."""
     return {
         "models": model_choices(),
         "default_model": AUTO_MODEL,
@@ -1721,7 +1866,16 @@ def market_company(symbol, period="1y"):
 
 @app.post("/api/agent/chat")
 def chat(req: ChatRequest):
+    """AI analyst: answer a question about a company from its filings and market data.
 
+    1. Fetch and index the ticker's latest SEC filings (cached after the first call).
+    2. BM25-retrieve the most relevant passages from those filings and the user's uploads.
+    3. Build the prompt: market snapshot, numbered passages, the page the user is on and its
+       results, and recent conversation.
+    4. Generate the answer (SYSTEM message), then check it with a second model (judge).
+    5. Turn citations into [SOURCE n] tags and return the answer with its sources, the check
+       score and the model that actually answered.
+    """
     model = check_ai_choice(req.model)
 
     if req.symbol:
@@ -1908,6 +2062,7 @@ def uploads_in_scope(symbol):
 
 @app.post("/api/documents/upload")
 async def upload(file: UploadFile = File(...), symbol: Optional[str] = Form(None)):
+    """Store an uploaded PDF/TXT/MD/CSV in the library and index its passages, scoped to a ticker or global."""
     data = await file.read(); filename = file.filename or "document"
     if not data:
         raise HTTPException(422, f"{filename} is empty.")
@@ -1973,6 +2128,7 @@ _OVERVIEW_CACHE={"at":0.0,"data":None}
 
 
 def _index_snapshot(symbol, label, kind):
+    """Last close and daily change of a market index or rate (S&P 500, Nasdaq, 10-year yield...) for the Overview page."""
     try:
         res=yahoo_chart(symbol,"3mo","1d"); q=(res.get("indicators") or {}).get("quote",[{}])[0]
         pts=[(t,c) for t,c in zip(res.get("timestamp") or [], q.get("close") or []) if c is not None]
@@ -2080,6 +2236,10 @@ def _last_price(symbol):
 
 @app.get("/api/insiders/{symbol}")
 def insiders_endpoint(symbol: str):
+    """Management & insiders data: officers and directors, insider trades and 5%+ holders.
+
+    Reads 12 months of SEC Forms 3/4/5 and Schedules 13D/13G through ownership.py; cached for six hours.
+    """
     symbol = symbol.upper().strip(); cik = _cik_or_404(symbol)
     def load():
         price = _last_price(symbol)
@@ -2092,6 +2252,12 @@ def insiders_endpoint(symbol: str):
 
 @app.get("/api/dividends/{symbol}")
 def dividends_endpoint(symbol: str):
+    """Dividends tab: yield, payout, growth and cover, compared with the market and the sector.
+
+    Dividend events come from Yahoo (15 years) and cash flows from SEC XBRL; payouts.py computes
+    yield, forward yield, payout and cash-payout ratios, growth, raise streak and cuts. Yields are
+    compared with SPY and the sector SPDR fund matched from the company's SEC industry code. Cached.
+    """
     symbol = symbol.upper().strip()
     def load():
         today = datetime.now(timezone.utc).date()
@@ -2147,6 +2313,12 @@ class ManagementRequest(BaseModel):
 
 @app.post("/api/management/assessment")
 def management_assessment(req: ManagementRequest):
+    """AI review of leadership, board and pay, written from the proxy statement and 10-K.
+
+    Retrieves passages per governance topic (MGMT_QUERIES), adds the current officers and
+    directors from Forms 3/4 so the model can flag changes, and asks the model (MGMT_SYSTEM)
+    for a cited assessment.
+    """
     symbol = req.symbol.upper().strip(); model = check_ai_choice(req.model)
     try: filings = fetch_filings(symbol)
     except requests.RequestException as e: raise HTTPException(502, f"SEC EDGAR unavailable: {type(e).__name__}") from e
@@ -2210,6 +2382,7 @@ class MnaRequest(BaseModel):
 
 
 def _mna_pair(req):
+    """Acquirer and target tickers from a request, upper-cased; 422 if either is missing or they are the same."""
     a, t = req.acquirer.upper().strip(), req.target.upper().strip()
     if not a or not t:
         raise HTTPException(422, "Enter both an acquirer and a target ticker.")
@@ -2220,6 +2393,11 @@ def _mna_pair(req):
 
 @app.post("/api/mna/analysis")
 def mna_analysis(req: MnaRequest):
+    """M&A deal analysis: both company snapshots, the deal model and five years of diligence.
+
+    Synergies default to 2% of the target's revenue when not given. The accretion/dilution maths
+    is in mna.deal_analysis; financial red flags come from mna's diligence functions.
+    """
     a_sym, t_sym = _mna_pair(req)
     snaps, statements = {}, {}
     for sym in (a_sym, t_sym):
@@ -2283,6 +2461,7 @@ class MnaMemoRequest(BaseModel):
 
 
 def _deal_digest(an):
+    """Plain-text summary of the deal model for the diligence memo prompt, so the model cites [DEAL MODEL] figures rather than computing its own."""
     if not an or not an.get("deal"):
         return "No deal model was supplied."
     d, acc, asm = an["deal"], an["accretion"], an["assumptions"]
@@ -2301,6 +2480,12 @@ def _deal_digest(an):
 
 @app.post("/api/mna/diligence")
 def mna_diligence(req: MnaMemoRequest):
+    """AI due-diligence memo for an M&A deal.
+
+    Retrieves passages per workstream (MNA_QUERIES) from the target's filings (5 per query) and
+    the acquirer's (2 per query), plus uploaded data-room documents, and asks the model
+    (MNA_SYSTEM) for a cited memo that also refers to the deal model's figures.
+    """
     a_sym, t_sym = _mna_pair(req)
     model = check_ai_choice(req.model)
     filings = {sym: fetch_filings(sym) for sym in (t_sym, a_sym)}
@@ -2363,6 +2548,10 @@ def backtest(): return {"status":"ready","message":"Use verified historical mark
 
 @app.post("/api/reports/equity")
 def equity_report(req: ReportRequest):
+    """Build and save a PDF report: equity research (default), ESG, M&A, or a Monte Carlo appendix.
+
+    The PDF is generated by report.py and also kept in the reports library for re-download.
+    """
     symbol=req.symbol.upper().strip(); buf=io.BytesIO()
     if req.kind=="mna":
         an=req.mna.get("analysis") or {}

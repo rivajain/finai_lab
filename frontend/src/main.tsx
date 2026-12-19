@@ -1,3 +1,14 @@
+// App shell and the original pages of the FinAI Research Lab frontend.
+// This file is the original repository's frontend, kept in its compact one-line-per-component form;
+// features added later live in their own modules (research, company, montecarlo, mna, bonds, home...).
+//   Nav, Head, Card, Metric   sidebar items, page header and small display pieces
+//   Dashboard                 the Overview page (see overview.tsx)
+//   Equity                    AI Equity Research: company picker, price chart, metrics, AI analyst, research tabs
+//   Valuation                 Valuation Workstation: CAPM/WACC/DCF assumptions, results and Monte Carlo DCF
+//   Quant, MandA, Bonds, Reports   thin wrappers around montecarlo.tsx, mna.tsx, bonds.tsx and library.tsx
+//   App                       hash routing (#/ home, #/app/<page>), pages kept mounted once visited, top bar
+// Financial figures and models come from the FastAPI backend (API); the browser formats them and derives
+// only simple display ratios (e.g. the terminal value's share of enterprise value).
 import React,{useEffect,useRef,useState} from "react";
 import {createRoot,type Root} from "react-dom/client";
 import ReactMarkdown from "react-markdown";
